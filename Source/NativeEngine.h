@@ -192,17 +192,18 @@ public:
         workers.clear();
     }
 
-    bool start (juce::String& err)
+    // wantBuffer: the screen's "audio stability" — 512 samples for "safe", 256 otherwise (never smaller than the device's own)
+    bool start (juce::String& err, int wantBuffer = 256)
     {
         if (running) return true;
         err = device.initialiseWithDefaultDevices (0, 2);
         if (err.isNotEmpty()) return false;
         if (auto* d = device.getCurrentAudioDevice())
         {
-            // a little more room on small machines: 256 samples if the device allows it
             auto setup = device.getAudioDeviceSetup();
-            if (setup.bufferSize < 256) { setup.bufferSize = 256; device.setAudioDeviceSetup (setup, true); }
-            juce::ignoreUnused (d);
+            int best = setup.bufferSize;
+            for (int b : d->getAvailableBufferSizes()) if (b >= wantBuffer) { best = juce::jmax (setup.bufferSize, b); break; }
+            if (best != setup.bufferSize) { setup.bufferSize = best; device.setAudioDeviceSetup (setup, true); }
         }
         device.addAudioCallback (this);
         running = true;
@@ -220,6 +221,7 @@ public:
     bool isRunning() const { return running; }
     double getSampleRate() const { return sr.load(); }
     double latencyMs() const { return latMs.load(); }
+    int bufferSize() { if (auto* d = device.getCurrentAudioDevice()) return d->getCurrentBufferSizeSamples(); return 0; }
     float cpu() { return (float) device.getCpuUsage(); }
     int voicesPlaying() const { return nVoices.load(); }
     int lateNotes() const { return late.load(); }
@@ -391,17 +393,35 @@ private:
 
         // render: spread busy tracks over the workers and this thread
         blockN = n; blockRate = rate;
-        if (nb > 1 && nWorkers > 0 && voices >= 6)   // waking threads costs more than a few light voices
+        // Other cores help only when one core is really busy (measured), and the audio thread never waits for a helper
+        // that has not started: every track is a job anyone can take, the audio thread takes jobs too, and at the end it
+        // only waits for the jobs already running on a helper.
+        const auto t0 = juce::Time::getHighResolutionTicks();
+        if (useHelpers && nb > 1 && nWorkers > 0)
         {
-            const int parts = juce::jmin (nb, nWorkers + 1);
-            pending.store (parts - 1);
-            for (int w = 0; w < parts - 1; ++w)
-                workers[(size_t) w]->go (busyList, nb, w + 1, parts);
-            for (int k = 0; k < nb; k += parts) renderTrack (busyList[k]);
-            while (pending.load (std::memory_order_acquire) > 0) std::this_thread::yield();
+            for (int k = 0; k < nb; ++k) jobList[k] = busyList[k];
+            jobCount = nb; jobsDone.store (0); nextJob.store (0, std::memory_order_release);
+            jobGen.fetch_add (1, std::memory_order_release);
+            for (int w = 0; w < juce::jmin (nWorkers, nb - 1); ++w) workers[(size_t) w]->wake.signal();
+            for (;;)
+            {
+                const int k = nextJob.fetch_add (1, std::memory_order_acq_rel);
+                if (k >= nb) break;
+                renderTrack (jobList[k]); jobsDone.fetch_add (1, std::memory_order_acq_rel);
+            }
+            while (jobsDone.load (std::memory_order_acquire) < nb) std::this_thread::yield();
+            jobCount = 0;
         }
         else
             for (int k = 0; k < nb; ++k) renderTrack (busyList[k]);
+        {
+            // load of this block on one core (0…1 of the block's time) → decide for the next blocks, with hysteresis
+            const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * rate / juce::jmax (1, n);
+            loadAvg += (used - loadAvg) * .05;
+            if (forceHelpers >= 0) useHelpers = forceHelpers > 0;
+            else if (! useHelpers && loadAvg > .35) useHelpers = true;
+            else if (useHelpers && loadAvg < .12) useHelpers = false;
+        }
 
         // sum → master
         float* L = numOut > 0 ? outs[0] : nullptr;
@@ -694,12 +714,6 @@ private:
             if (! startRealtimeThread (juce::Thread::RealtimeOptions{}.withPriority (8)))
                 startThread (juce::Thread::Priority::highest);
         }
-        void go (const int* list, int nb, int first, int stride)
-        {
-            for (int k = 0; k < nb; ++k) jobs[k] = list[k];
-            nJobs = nb; from = first; by = stride;
-            wake.signal();
-        }
         void quit() { signalThreadShouldExit(); wake.signal(); stopThread (2000); }
         void run() override
         {
@@ -707,15 +721,21 @@ private:
             {
                 wake.wait (100);
                 if (threadShouldExit()) break;
-                if (nJobs <= 0) continue;
-                for (int k = from; k < nJobs; k += by) eng.renderTrack (jobs[k]);
-                nJobs = 0;
-                eng.pending.fetch_sub (1, std::memory_order_release);
+                const int gen = eng.jobGen.load (std::memory_order_acquire);
+                if (gen == seen) continue;
+                seen = gen;
+                for (;;)
+                {
+                    const int n = eng.jobCount;
+                    const int k = eng.nextJob.fetch_add (1, std::memory_order_acq_rel);
+                    if (k >= n) break;
+                    eng.renderTrack (eng.jobList[k]); eng.jobsDone.fetch_add (1, std::memory_order_acq_rel);
+                }
             }
         }
         NativeEngine& eng;
         juce::WaitableEvent wake;
-        int jobs[numTracks] {}; int nJobs = 0, from = 0, by = 1;
+        int seen = 0;
     };
 
     juce::AudioDeviceManager device;
@@ -724,7 +744,17 @@ private:
     std::atomic<float> mGain { .8f };
     double clkBase = -1;   // smoothed app-clock time of sample 0 (removes the jitter of when the callback happens to run)
     std::atomic<bool> haveClock { false };
-    std::atomic<int> nVoices { 0 }, late { 0 }, pending { 0 };
+    std::atomic<int> nVoices { 0 }, late { 0 };
+    // shared job list for the helpers
+    int jobList[numTracks] {}; int jobCount = 0;
+    std::atomic<int> nextJob { 1 << 20 }, jobsDone { 0 }, jobGen { 0 };
+    bool useHelpers = false; double loadAvg = 0; int forceHelpers = -1;
+public:
+    bool helpersOn() const { return useHelpers; }
+    void setForceHelpers (int m) { forceHelpers = m; useHelpers = m > 0; }   // tests: −1 automatic, 0 never, 1 always
+    double renderLoad() const { return loadAvg; }
+    int xruns() { if (auto* d = device.getCurrentAudioDevice()) return d->getXRunCount(); return -1; }
+private:
     juce::int64 sampleNow = 0;
     int maxBlock = 512, blockN = 0; double blockRate = 48000.0;
     Track tracks[numTracks];
