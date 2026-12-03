@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <map>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -90,6 +91,17 @@ struct Biquad
             const double alpha = sw / (2.0 * juce::jmax (1.0e-4, q));
             B0 = alpha; B1 = 0; B2 = -alpha; A0 = 1 + alpha; A1 = -2 * cw; A2 = 1 - alpha;
         }
+        else if (type == 5)           // low shelf (S = 1)
+        {
+            const double A = std::pow (10.0, shelfDb / 40.0), alpha = sw / 2.0 * std::sqrt (2.0), sa = 2 * std::sqrt (A) * alpha;
+            B0 = A * ((A + 1) - (A - 1) * cw + sa); B1 = 2 * A * ((A - 1) - (A + 1) * cw); B2 = A * ((A + 1) - (A - 1) * cw - sa);
+            A0 = (A + 1) + (A - 1) * cw + sa; A1 = -2 * ((A - 1) + (A + 1) * cw); A2 = (A + 1) + (A - 1) * cw - sa;
+        }
+        else if (type == 6)           // peaking, Q plain
+        {
+            const double A = std::pow (10.0, shelfDb / 40.0), alpha = sw / (2.0 * juce::jmax (1.0e-4, q));
+            B0 = 1 + alpha * A; B1 = -2 * cw; B2 = 1 - alpha * A; A0 = 1 + alpha / A; A1 = -2 * cw; A2 = 1 - alpha / A;
+        }
         else                          // 4: high shelf (S = 1)
         {
             const double A = std::pow (10.0, shelfDb / 40.0), alpha = sw / 2.0 * std::sqrt ((A + 1 / A) * (1 / 1.0 - 1) + 2), sa = 2 * std::sqrt (A) * alpha;
@@ -125,6 +137,17 @@ struct Voice
     bool stereo = false;
 };
 
+// A track's insert EQ (the screen's graphic EQ, as the browser builds it: a chain of biquads + output level) and the
+// frequency ducker (a peaking band that dips when another track hits).
+struct InsertEq
+{
+    static constexpr int maxBands = 24;
+    int n = 0;
+    int type[maxBands] {}; float f[maxBands] {}, q[maxBands] {}, g[maxBands] {};
+    float out = 1;
+    bool dk = false; float dkF = 55, dkQ = .7f;
+};
+
 struct Track
 {
     static constexpr int maxVoices = 16;
@@ -138,7 +161,15 @@ struct Track
     float duckNow = 1, duckTarget = 1; juce::int64 duckBackAt = -1;
     juce::AudioBuffer<float> out;
     bool busy = false;
+    // insert EQ: written by the message thread under the lock, picked up by the audio thread when it can take it
+    juce::SpinLock eqLock; InsertEq eqNext; std::atomic<bool> eqDirty { false };
+    InsertEq eqT, eqNow; Biquad eqBq[InsertEq::maxBands]; bool eqOn = false; float outNow = 1;
+    Biquad dkBq; float dkGain = 0; double dkCoefS = 0;
+    struct DkEv { juce::int64 at; float g, r; };
+    DkEv dks[8]; int nDks = 0; float dkTarget = 0, dkTau = .003f; juce::int64 dkBackAt = -1; float dkBackTau = .04f;
 };
+
+struct DkHit { int track; double whenMs; float g, r; };
 
 //==============================================================================
 class NativeEngine final : public juce::AudioIODeviceCallback
@@ -217,6 +248,22 @@ public:
     }
 
     void setMaster (float g) { mGain.store (g); }
+
+    void setEq (int t, const InsertEq& e)
+    {
+        if (t < 0 || t >= numTracks) return;
+        const juce::SpinLock::ScopedLockType sl (tracks[t].eqLock);
+        tracks[t].eqNext = e; tracks[t].eqDirty.store (true);
+    }
+
+    void pushDk (const DkHit& d)
+    {
+        int s1, n1, s2, n2;
+        dkFifo.prepareToWrite (1, s1, n1, s2, n2);
+        if (n1 + n2 < 1) return;
+        dkRing[(size_t) (n1 > 0 ? s1 : s2)] = d;
+        dkFifo.finishedWrite (1);
+    }
 
     void setTrack (int t, float vol, float hz)
     {
@@ -320,6 +367,16 @@ private:
         }
         duckFifo.finishedRead (n1 + n2);
 
+        dkFifo.prepareToRead (dkFifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k)
+        {
+            const auto& d = dkRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
+            if (d.track < 0 || d.track >= numTracks) continue;
+            auto& t = tracks[d.track];
+            if (t.nDks < 8) t.dks[t.nDks++] = { juce::jmax (sampleNow, toSample (d.whenMs)), d.g, d.r };
+        }
+        dkFifo.finishedRead (n1 + n2);
+
         // which tracks have work
         int busyList[numTracks]; int nb = 0;
         int voices = 0;
@@ -328,7 +385,7 @@ private:
             auto& t = tracks[i];
             t.busy = false;
             for (auto& v : t.voices) if (v.active) { t.busy = true; ++voices; }
-            if (t.busy || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f) busyList[nb++] = i;
+            if (t.busy || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
         }
         nVoices.store (voices);
 
@@ -461,10 +518,73 @@ private:
             L[i] = t.hp.run (0, L[i] * g);
             R[i] = t.hp.run (1, R[i] * g);
         }
+        insert (t, L, R, n, rate);
+
         // forget duck events that are done
         int keep = 0;
         for (int k = 0; k < t.nDucks; ++k) if (t.ducks[k].at >= sampleNow + n) t.ducks[keep++] = t.ducks[k];
         t.nDucks = keep;
+    }
+
+    // insert EQ + frequency ducker, after the role low-cut (the browser order: fader → low-cut → insert → kick duck; the duck is a gain, so its place does not matter)
+    void insert (Track& t, float* L, float* R, int n, double rate)
+    {
+        if (t.eqDirty.load())
+        {
+            const juce::SpinLock::ScopedTryLockType sl (t.eqLock);
+            if (sl.isLocked())
+            {
+                const bool shapeChanged = t.eqNext.n != t.eqT.n || std::memcmp (t.eqNext.type, t.eqT.type, sizeof (t.eqT.type)) != 0;
+                t.eqT = t.eqNext; t.eqDirty.store (false);
+                if (shapeChanged || ! t.eqOn) { t.eqNow = t.eqT; for (int k = 0; k < t.eqT.n; ++k) { t.eqBq[k] = Biquad(); t.eqBq[k].set (t.eqT.type[k], t.eqT.f[k], t.eqT.q[k], rate, t.eqT.g[k]); } t.outNow = t.eqT.out; }
+                if (t.eqT.dk && ! t.eqNow.dk) { t.dkBq = Biquad(); t.dkGain = 0; }
+                t.eqNow.dk = t.eqT.dk; t.eqNow.dkF = t.eqT.dkF; t.eqNow.dkQ = t.eqT.dkQ;
+                t.eqOn = t.eqT.n > 0 || t.eqT.dk || std::abs (t.eqT.out - 1.f) > 1.0e-4f;
+            }
+        }
+        if (! t.eqOn) return;
+        // knob moves glide like the browser's 20 ms ramps (once per block)
+        const float a = (float) (1.0 - std::exp (-(double) n / (.02 * rate)));
+        bool moved = false;
+        for (int k = 0; k < t.eqNow.n; ++k)
+        {
+            auto glide = [&] (float& v, float target) { if (std::abs (target - v) > 1.0e-4f * (1 + std::abs (target))) { v += (target - v) * a; moved = true; } else v = target; };
+            const float f0 = t.eqNow.f[k], q0 = t.eqNow.q[k], g0 = t.eqNow.g[k];
+            glide (t.eqNow.f[k], t.eqT.f[k]); glide (t.eqNow.q[k], t.eqT.q[k]); glide (t.eqNow.g[k], t.eqT.g[k]);
+            if (t.eqNow.f[k] != f0 || t.eqNow.q[k] != q0 || t.eqNow.g[k] != g0) t.eqBq[k].set (t.eqNow.type[k], t.eqNow.f[k], t.eqNow.q[k], rate, t.eqNow.g[k]);
+        }
+        juce::ignoreUnused (moved);
+        const float o0 = t.outNow; t.outNow += (t.eqT.out - t.outNow) * a;
+        for (int k = 0; k < t.eqNow.n; ++k)
+        {
+            auto& bq = t.eqBq[k];
+            for (int i = 0; i < n; ++i) { L[i] = bq.run (0, L[i]); R[i] = bq.run (1, R[i]); }
+        }
+        if (o0 != 1.f || t.outNow != 1.f)
+            for (int i = 0; i < n; ++i) { const float g = o0 + (t.outNow - o0) * (float) i / (float) n; L[i] *= g; R[i] *= g; }
+
+        // frequency ducker: dips by g dB with a 3 ms fall, back to 0 dB from 35 ms later with r/3
+        if (t.eqNow.dk)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const juce::int64 s = sampleNow + i;
+                for (int k = 0; k < t.nDks; ++k)
+                    if (t.dks[k].at == s) { t.dkTarget = t.dks[k].g; t.dkTau = .003f; t.dkBackAt = s + (juce::int64) (.035 * rate); t.dkBackTau = juce::jmax (.001f, t.dks[k].r / 3); }
+                if (t.dkBackAt >= 0 && s >= t.dkBackAt) { t.dkTarget = 0; t.dkTau = t.dkBackTau; t.dkBackAt = -1; }
+                if ((i & 15) == 0)
+                {
+                    const float c = (float) (1.0 - std::exp (-16.0 / (t.dkTau * rate)));
+                    t.dkGain += (t.dkTarget - t.dkGain) * c;
+                    t.dkBq.set (6, t.eqNow.dkF, t.eqNow.dkQ, rate, t.dkGain);
+                }
+                L[i] = t.dkBq.run (0, L[i]); R[i] = t.dkBq.run (1, R[i]);
+            }
+            int keep = 0;
+            for (int k = 0; k < t.nDks; ++k) if (t.dks[k].at >= sampleNow + n) t.dks[keep++] = t.dks[k];
+            t.nDks = keep;
+        }
+        else t.nDks = 0;
     }
 
     static inline float shape (const Recipe& r, float x)
@@ -615,6 +735,8 @@ private:
     std::vector<Wait> waiting = std::vector<Wait> (4096); int nWait = 0;
     juce::AbstractFifo fifo { 4096 };
     std::vector<Recipe> ring = std::vector<Recipe> (4096);
+    juce::AbstractFifo dkFifo { 256 };
+    std::vector<DkHit> dkRing = std::vector<DkHit> (256);
     juce::AbstractFifo duckFifo { 256 };
     std::vector<Duck> duckRing = std::vector<Duck> (256);
 };
