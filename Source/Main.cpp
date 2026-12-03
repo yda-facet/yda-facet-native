@@ -7,6 +7,7 @@
 //        app icon, and recovery: the song is copied to disk every 30 s; after an unexpected end the app offers it back
 // 0.4.0  native sound engine (test switch on the screen: ⚙ → "Play with the app's sound"): notes the engine can play are
 //        sent as finished recipes and played on the Mac's output, tracks spread over several cores; the rest stays in the screen
+// 0.5.0  the app sound also plays a track's insert EQ and its frequency ducker
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -408,7 +409,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.4.0',engine:1,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.5.0',engine:2,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -498,6 +499,7 @@ static const char* userScript = R"JS(
 //   facetNatVoice {v:[[…]]}    finished notes (fixed field order, see onVoices)
 //   facetNatDuck {d:[[track, whenMs, depth]]}
 //   facetNatTracks {t:[[i, vol, hz]], m}
+//   facetNatEq {i, b, out, dk}   a track's insert EQ and frequency ducker;  facetNatDk {d:[[track, whenMs, gainDb, release]]}
 //   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
 // While on, facetNatStat {cpu, voices, late, lat, sr} goes back twice a second.
 class NatBridge final : private juce::Timer
@@ -609,6 +611,33 @@ public:
         if (v.hasProperty ("m")) engine->setMaster ((float) (double) v["m"]);
     }
 
+    // facetNatEq {i, b:[[type, f, q, gainDb]…], out, dk:[f, q] | null}  — type: 1 LP, 2 HP, 4 high shelf, 5 low shelf, 6 peaking
+    void onEq (const juce::var& v)
+    {
+        if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
+        facet::InsertEq e;
+        if (auto* b = v["b"].getArray())
+            for (auto& x : *b)
+                if (auto* a = x.getArray(); a != nullptr && a->size() >= 4 && e.n < facet::InsertEq::maxBands)
+                {
+                    e.type[e.n] = (int) (*a)[0]; e.f[e.n] = (float) (double) (*a)[1]; e.q[e.n] = (float) (double) (*a)[2]; e.g[e.n] = (float) (double) (*a)[3];
+                    ++e.n;
+                }
+        e.out = v.hasProperty ("out") ? (float) (double) v["out"] : 1.f;
+        if (auto* d = v["dk"].getArray(); d != nullptr && d->size() >= 2) { e.dk = true; e.dkF = (float) (double) (*d)[0]; e.dkQ = (float) (double) (*d)[1]; }
+        engine->setEq ((int) v["i"], e);
+    }
+
+    // facetNatDk {d:[[track, whenMs, gainDb, release]]}: another track hit → this track's ducker band dips
+    void onDk (const juce::var& v)
+    {
+        if (engine == nullptr) return;
+        if (auto* arr = v["d"].getArray())
+            for (auto& e : *arr)
+                if (auto* a = e.getArray(); a != nullptr && a->size() >= 4)
+                    engine->pushDk ({ (int) (*a)[0], (double) (*a)[1], (float) (double) (*a)[2], (float) (double) (*a)[3] });
+    }
+
     void onPing (const juce::var& v)
     {
         auto* o = new juce::DynamicObject();
@@ -660,6 +689,8 @@ public:
                      .withEventListener ("facetNatDuck",   [this] (juce::var v) { nat.onDucks (v); })
                      .withEventListener ("facetNatTracks", [this] (juce::var v) { nat.onTracks (v); })
                      .withEventListener ("facetNatPing",   [this] (juce::var v) { nat.onPing (v); })
+                     .withEventListener ("facetNatEq",     [this] (juce::var v) { nat.onEq (v); })
+                     .withEventListener ("facetNatDk",     [this] (juce::var v) { nat.onDk (v); })
                      .withEventListener ("facetNatClock",  [this] (juce::var v) { nat.onClock (v); })
                      .withEventListener ("facetTest", [] (juce::var v)
                      {
