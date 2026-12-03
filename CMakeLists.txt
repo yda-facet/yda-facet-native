@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
 
-project(YdaFacet VERSION 0.3.0)
+project(YdaFacet VERSION 0.4.0)
 
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -67,4 +67,14 @@ else()
     add_custom_command(TARGET YdaFacet POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/web/facet.html"
                 "$<TARGET_FILE_DIR:YdaFacet>/facet.html")
+endif()
+
+# Offline test of the native engine (Linux checks only; not part of the app)
+if(FACET_TESTS)
+    juce_add_console_app(FacetEngineTest PRODUCT_NAME "FacetEngineTest")
+    target_sources(FacetEngineTest PRIVATE tests/engine_test.cpp)
+    juce_generate_juce_header(FacetEngineTest)
+    target_compile_definitions(FacetEngineTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(FacetEngineTest PRIVATE juce::juce_audio_devices juce::juce_audio_basics juce::juce_events juce::juce_core
+                          PUBLIC juce::juce_recommended_config_flags)
 endif()
