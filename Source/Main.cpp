@@ -5,9 +5,11 @@
 // 0.3.0  MIDI (Web MIDI for the screen, through the Mac's MIDI), alert / confirm / prompt as Mac dialogs,
 //        new app versions are fetched from GitHub into the "native" folder and announced with the same bar,
 //        app icon, and recovery: the song is copied to disk every 30 s; after an unexpected end the app offers it back
-// Sound still runs inside the web view for now; later steps move it into a native engine.
+// 0.4.0  native sound engine (test switch on the screen: ⚙ → "Play with the app's sound"): notes the engine can play are
+//        sent as finished recipes and played on the Mac's output, tracks spread over several cores; the rest stays in the screen
 
 #include <JuceHeader.h>
+#include "NativeEngine.h"
 
 #if JUCE_MAC
 bool facetInstallJsDialogs (void* peerView, bool autoOK);   // Source/MacBits.mm
@@ -405,8 +407,8 @@ static const char* userScript = R"JS(
 (function(){
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
-  window.__FACET_NATIVE__={shell:'0.3.0'};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
+  window.__FACET_NATIVE__={shell:'0.4.0',engine:1,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -489,6 +491,153 @@ static const char* userScript = R"JS(
 )JS";
 
 //==============================================================================
+//==============================================================================
+// Native engine bridge (0.4.0). The screen sends:
+//   facetNatOn {on}            start / stop the engine          → facetNatState {on, sr, lat, cores, err}
+//   facetNatSample {id,i,n,ch,sr,len,data}  a sample in pieces (float32, channel after channel, base64) → facetNatHave {id}
+//   facetNatVoice {v:[[…]]}    finished notes (fixed field order, see onVoices)
+//   facetNatDuck {d:[[track, whenMs, depth]]}
+//   facetNatTracks {t:[[i, vol, hz]], m}
+//   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
+// While on, facetNatStat {cpu, voices, late, lat, sr} goes back twice a second.
+class NatBridge final : private juce::Timer
+{
+public:
+    std::function<void (const juce::Identifier&, juce::var)> emit;
+
+    ~NatBridge() override { stopTimer(); engine.reset(); }
+
+    void onOn (const juce::var& v)
+    {
+        const bool want = (bool) v["on"];
+        auto* o = new juce::DynamicObject();
+        if (want)
+        {
+            if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
+            juce::String err;
+            const bool ok = engine->start (err);
+            o->setProperty ("on", ok);
+            o->setProperty ("err", err);
+            if (ok) startTimer (500);
+        }
+        else
+        {
+            stopTimer();
+            if (engine != nullptr) engine->stop();
+            o->setProperty ("on", false);
+        }
+        if (engine != nullptr)
+        {
+            o->setProperty ("sr", engine->getSampleRate());
+            o->setProperty ("lat", engine->latencyMs());
+        }
+        o->setProperty ("cores", (int) std::thread::hardware_concurrency());
+        if (emit) emit ("facetNatState", juce::var (o));
+    }
+
+    void onSample (const juce::var& v)
+    {
+        const int id = v["id"], i = v["i"], n = v["n"];
+        auto& p = parts[id];
+        if (i == 0) { p.reset(); p.ch = v["ch"]; p.len = v["len"]; p.sr = v["sr"]; }
+        juce::MemoryOutputStream mo;
+        juce::Base64::convertFromBase64 (mo, v["data"].toString());
+        p.bytes.append (mo.getData(), mo.getDataSize());
+        if (i + 1 < n) return;
+        const int ch = juce::jlimit (1, 2, p.ch), len = p.len;
+        if (len > 0 && (int) p.bytes.getSize() >= ch * len * 4)
+        {
+            auto b = std::make_unique<facet::SampleBuf>();
+            b->sampleRate = p.sr > 0 ? p.sr : 48000.0;
+            b->data.setSize (ch, len);
+            auto* f = static_cast<const float*> (p.bytes.getData());
+            for (int c = 0; c < ch; ++c) b->data.copyFrom (c, 0, f + (size_t) c * (size_t) len, len);
+            bufs[id] = std::move (b);   // kept for the session: a voice may still be reading an older one
+            auto* o = new juce::DynamicObject();
+            o->setProperty ("id", id);
+            if (emit) emit ("facetNatHave", juce::var (o));
+        }
+        parts.erase (id);
+    }
+
+    // [track, whenMs, buf, startSec, endSec, rate, gain, pan, slv, a, d, s, r, gate, useEnv, stopSec,
+    //  drvK, drvGain, foldK, foldGain, crushBits, crushGain, ftype, fq, fc, fStart, fTau, fComp, vtone, shelfDb, chokeOld, chokeTau, cap,
+    //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT]
+    void onVoices (const juce::var& v)
+    {
+        if (engine == nullptr || ! engine->isRunning()) return;
+        if (auto* arr = v["v"].getArray())
+            for (auto& e : *arr)
+            {
+                auto* a = e.getArray();
+                if (a == nullptr || a->size() < 33) continue;
+                auto F = [a] (int k) { return (double) (*a)[k]; };
+                auto it = bufs.find ((int) F (2));
+                if (it == bufs.end()) continue;
+                facet::Recipe r;
+                r.track = (int) F (0); r.whenMs = F (1); r.buf = it->second.get();
+                r.startSec = F (3); r.endSec = F (4); r.rate = F (5); r.gain = (float) F (6); r.pan = (float) F (7); r.slv = (float) F (8);
+                r.a = (float) F (9); r.d = (float) F (10); r.s = (float) F (11); r.r = (float) F (12); r.gate = F (13); r.useEnv = F (14) != 0; r.stopSec = F (15);
+                r.drvK = (int) F (16); r.drvGain = (float) F (17); r.foldK = (int) F (18); r.foldGain = (float) F (19); r.crushBits = (int) F (20); r.crushGain = (float) F (21);
+                r.ftype = (int) F (22); r.fq = (float) F (23); r.fc = (float) F (24); r.fStart = (float) F (25); r.fTau = (float) F (26); r.fComp = (float) F (27);
+                r.vtone = (float) F (28); r.shelfDb = (float) F (29); r.chokeOld = F (30) != 0; r.chokeTau = (float) F (31); r.cap = (int) F (32);
+                if (a->size() >= 41)   // DRUM: click sample, FM thump, DECAY shape
+                {
+                    if (auto c = bufs.find ((int) F (33)); c != bufs.end()) { r.clk = c->second.get(); r.clkRate = F (34); r.clkGain = (float) F (35); }
+                    r.kfmHz = (float) F (36); r.kfmI = (float) F (37); r.kfmTau = juce::jmax (.001f, (float) F (38)); r.dcv = (float) F (39); r.dcvT = F (40);
+                }
+                engine->push (r);
+            }
+    }
+
+    void onDucks (const juce::var& v)
+    {
+        if (engine == nullptr) return;
+        if (auto* arr = v["d"].getArray())
+            for (auto& e : *arr)
+                if (auto* a = e.getArray(); a != nullptr && a->size() >= 3)
+                    engine->pushDuck ({ (int) (*a)[0], (double) (*a)[1], (float) (double) (*a)[2] });
+    }
+
+    void onTracks (const juce::var& v)
+    {
+        if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
+        if (auto* arr = v["t"].getArray())
+            for (auto& e : *arr)
+                if (auto* a = e.getArray(); a != nullptr && a->size() >= 3)
+                    engine->setTrack ((int) (*a)[0], (float) (double) (*a)[1], (float) (double) (*a)[2]);
+        if (v.hasProperty ("m")) engine->setMaster ((float) (double) v["m"]);
+    }
+
+    void onPing (const juce::var& v)
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("j", v["j"]);
+        o->setProperty ("n", juce::Time::getMillisecondCounterHiRes());
+        if (emit) emit ("facetNatPong", juce::var (o));
+    }
+
+    void onClock (const juce::var& v) { if (engine != nullptr) engine->setClockOffset ((double) v["off"]); }
+
+private:
+    void timerCallback() override
+    {
+        if (engine == nullptr || ! emit) return;
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("cpu", engine->cpu());
+        o->setProperty ("voices", engine->voicesPlaying());
+        o->setProperty ("late", engine->lateNotes());
+        o->setProperty ("lat", engine->latencyMs());
+        o->setProperty ("sr", engine->getSampleRate());
+        emit ("facetNatStat", juce::var (o));
+    }
+
+    struct Part { int ch = 1, len = 0; double sr = 48000; juce::MemoryBlock bytes; void reset() { bytes.reset(); } };
+    std::unique_ptr<facet::NativeEngine> engine;
+    std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+    std::map<int, Part> parts;
+};
+
 class MainComponent final : public juce::Component,
                             private juce::Timer
 {
@@ -505,6 +654,13 @@ public:
                      .withEventListener ("facetMidiOut", [this] (juce::var v)  { midi.send (v); })
                      .withEventListener ("facetOpenFolder", [this] (juce::var) { if (appFile.exists()) appFile.revealToUser(); })
                      .withEventListener ("facetRestore", [this] (juce::var) { restoreSnapshot(); })
+                     .withEventListener ("facetNatOn",     [this] (juce::var v) { nat.onOn (v); })
+                     .withEventListener ("facetNatSample", [this] (juce::var v) { nat.onSample (v); })
+                     .withEventListener ("facetNatVoice",  [this] (juce::var v) { nat.onVoices (v); })
+                     .withEventListener ("facetNatDuck",   [this] (juce::var v) { nat.onDucks (v); })
+                     .withEventListener ("facetNatTracks", [this] (juce::var v) { nat.onTracks (v); })
+                     .withEventListener ("facetNatPing",   [this] (juce::var v) { nat.onPing (v); })
+                     .withEventListener ("facetNatClock",  [this] (juce::var v) { nat.onClock (v); })
                      .withEventListener ("facetTest", [] (juce::var v)
                      {
                          supportDir().getChildFile ("boot.txt").appendText ("test " + juce::JSON::toString (v, true) + "\n");
@@ -513,6 +669,7 @@ public:
         addAndMakeVisible (browser);
         midi.emit = [this] (const juce::Identifier& id, juce::var v) { browser.emitEventIfBrowserIsVisible (id, v); };
         midi.start();
+        nat.emit = [this] (const juce::Identifier& id, juce::var v) { browser.emitEventIfBrowserIsVisible (id, v); };
         snapTimer.fn = [this] { takeSnapshot(); };
         selfTest = juce::SystemStats::getEnvironmentVariable ("FACET_SELFTEST", {}).isNotEmpty();
 
@@ -649,6 +806,14 @@ private:
            #endif
             browser.evaluateJavascript (juce::String ("(function(){") + c + "var b=window.__JUCE__.backend;"
                                         "navigator.requestMIDIAccess().then(function(a){b.emitEvent('facetTest',{confirm:c,midiIn:a.inputs.size,midiOut:a.outputs.size})})})()");
+            // the sound engine bridge: start → state, a tiny sample → acknowledged, ping → pong, then off again
+            browser.evaluateJavascript ("(function(){var F=window.__FACET_NATIVE__,r={};"
+                                        "F.on('facetNatState',function(o){if(!('on' in r)){r.on=!!o.on;r.err=o.err||'';r.cores=o.cores;r.sr=o.sr}});"
+                                        "F.on('facetNatHave',function(o){r.have=o.id});F.on('facetNatPong',function(o){r.pong=typeof o.n==='number'});"
+                                        "F.send('facetNatOn',{on:true});"
+                                        "F.send('facetNatSample',{id:999,i:0,n:1,ch:1,len:4,sr:48000,data:btoa(String.fromCharCode.apply(null,new Uint8Array(new Float32Array([0,.5,-.5,0]).buffer)))});"
+                                        "F.send('facetNatPing',{j:performance.now()});"
+                                        "setTimeout(function(){F.send('facetNatOn',{on:false});F.send('facetTest',{nat:r})},1500)})()");
         }
         if (selfTest && switched)
             juce::JUCEApplication::getInstance()->systemRequestedQuit();
@@ -755,6 +920,7 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<Updater> updater;
     MidiBridge midi;
+    NatBridge nat;
     juce::File appFile;
     SnapTimer snapTimer;
     juce::int64 lastSnapHash = 0;
