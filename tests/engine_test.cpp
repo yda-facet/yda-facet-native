@@ -19,6 +19,7 @@ int main (int argc, char** argv)
             bufs[(int) b["id"]] = std::move (sb);
         }
         facet::NativeEngine eng;
+        if (auto h = juce::SystemStats::getEnvironmentVariable ("FACET_HELPERS", {}); h.isNotEmpty()) eng.setForceHelpers (h.getIntValue());
         for (auto& t : *js["tracks"].getArray()) eng.setTrack ((int) t[0], (float) (double) t[1], (float) (double) t[2]);
         if (auto* eqs = js["eq"].getArray())
             for (auto& q : *eqs)
