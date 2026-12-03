@@ -8,6 +8,7 @@
 // 0.4.0  native sound engine (test switch on the screen: ⚙ → "Play with the app's sound"): notes the engine can play are
 //        sent as finished recipes and played on the Mac's output, tracks spread over several cores; the rest stays in the screen
 // 0.5.0  the app sound also plays a track's insert EQ and its frequency ducker
+// 0.5.1  fewer dropouts: helper cores only when one core is really busy, and the audio thread never waits for a helper that has not started
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -409,7 +410,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.5.0',engine:2,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.5.1',engine:2,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -517,7 +518,7 @@ public:
         {
             if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
             juce::String err;
-            const bool ok = engine->start (err);
+            const bool ok = engine->start (err, v.hasProperty ("buf") ? (int) v["buf"] : 256);
             o->setProperty ("on", ok);
             o->setProperty ("err", err);
             if (ok) startTimer (500);
@@ -532,6 +533,7 @@ public:
         {
             o->setProperty ("sr", engine->getSampleRate());
             o->setProperty ("lat", engine->latencyMs());
+            o->setProperty ("buf", engine->bufferSize());
         }
         o->setProperty ("cores", (int) std::thread::hardware_concurrency());
         if (emit) emit ("facetNatState", juce::var (o));
@@ -658,6 +660,9 @@ private:
         o->setProperty ("late", engine->lateNotes());
         o->setProperty ("lat", engine->latencyMs());
         o->setProperty ("sr", engine->getSampleRate());
+        o->setProperty ("xruns", engine->xruns());
+        o->setProperty ("load", engine->renderLoad());
+        o->setProperty ("helpers", engine->helpersOn());
         emit ("facetNatStat", juce::var (o));
     }
 
