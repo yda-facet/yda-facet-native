@@ -1,0 +1,82 @@
+// Renders recipes with the native engine offline, for comparison with the browser.
+// usage: FacetEngineTest <sample.f32> <channels> <sampleRate> <recipes.json> <out.f32> <seconds>
+#include <JuceHeader.h>
+#include "../Source/NativeEngine.h"
+
+int main (int argc, char** argv)
+{
+    // --song <song.json> <out.f32> <seconds>: buffers + raw recipe arrays exactly as the screen sends them (the app's field order)
+    if (argc >= 5 && juce::String (argv[1]) == "--song")
+    {
+        auto js = juce::JSON::parse (juce::File (argv[2]));
+        std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+        for (auto& b : *js["buffers"].getArray())
+        {
+            juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb);
+            const int ch = b["ch"], len = b["len"];
+            auto sb = std::make_unique<facet::SampleBuf>(); sb->sampleRate = b["sr"]; sb->data.setSize (ch, len);
+            for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
+            bufs[(int) b["id"]] = std::move (sb);
+        }
+        facet::NativeEngine eng;
+        for (auto& t : *js["tracks"].getArray()) eng.setTrack ((int) t[0], (float) (double) t[1], (float) (double) t[2]);
+        for (auto& e : *js["voices"].getArray())
+        {
+            auto* a = e.getArray(); auto F = [a] (int k) { return (double) (*a)[k]; };
+            facet::Recipe r; r.track = (int) F (0); r.whenMs = F (1); r.buf = bufs[(int) F (2)].get();
+            r.startSec = F (3); r.endSec = F (4); r.rate = F (5); r.gain = (float) F (6); r.pan = (float) F (7); r.slv = (float) F (8);
+            r.a = (float) F (9); r.d = (float) F (10); r.s = (float) F (11); r.r = (float) F (12); r.gate = F (13); r.useEnv = F (14) != 0; r.stopSec = F (15);
+            r.drvK = (int) F (16); r.drvGain = (float) F (17); r.foldK = (int) F (18); r.foldGain = (float) F (19); r.crushBits = (int) F (20); r.crushGain = (float) F (21);
+            r.ftype = (int) F (22); r.fq = (float) F (23); r.fc = (float) F (24); r.fStart = (float) F (25); r.fTau = (float) F (26); r.fComp = (float) F (27);
+            r.vtone = (float) F (28); r.shelfDb = (float) F (29); r.chokeOld = F (30) != 0; r.chokeTau = (float) F (31); r.cap = (int) F (32);
+            if (a->size() >= 41) { if (bufs.count ((int) F (33))) { r.clk = bufs[(int) F (33)].get(); r.clkRate = F (34); r.clkGain = (float) F (35); }
+                                   r.kfmHz = (float) F (36); r.kfmI = (float) F (37); r.kfmTau = juce::jmax (.001f, (float) F (38)); r.dcv = (float) F (39); r.dcvT = F (40); }
+            if (r.buf) eng.push (r);
+        }
+        juce::AudioBuffer<float> out; const double rate = 48000;
+        eng.renderOffline (rate, 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out);
+        juce::MemoryOutputStream mo;
+        for (int k = 0; k < out.getNumSamples(); ++k) for (int c = 0; c < 2; ++c) { float x = out.getSample (c, k); mo.write (&x, 4); }
+        juce::File (argv[3]).replaceWithData (mo.getData(), mo.getDataSize());
+        std::cout << "late " << eng.lateNotes() << std::endl;
+        return 0;
+    }
+
+    if (argc < 7) return 2;
+    juce::File sf (argv[1]); const int ch = juce::String (argv[2]).getIntValue(); const double ssr = juce::String (argv[3]).getDoubleValue();
+    juce::MemoryBlock mb; sf.loadFileAsData (mb);
+    const int len = (int) (mb.getSize() / sizeof (float) / (size_t) ch);
+    facet::SampleBuf buf; buf.sampleRate = ssr; buf.data.setSize (ch, len);
+    auto* f = static_cast<const float*> (mb.getData());
+    for (int c = 0; c < ch; ++c) for (int i = 0; i < len; ++i) buf.data.setSample (c, i, f[i * ch + c]);
+
+    auto js = juce::JSON::parse (juce::File (argv[4]).loadFileAsString());
+    facet::NativeEngine eng;
+    const double rate = 48000;
+    for (auto& v : *js["recipes"].getArray())
+    {
+        facet::Recipe r;
+        r.track = v["track"]; r.whenMs = v["whenMs"]; r.buf = &buf;
+        r.startSec = v["startSec"]; r.endSec = v.hasProperty ("endSec") ? (double) v["endSec"] : -1.0;
+        r.rate = v["rate"]; r.gain = (float) (double) v["gain"]; r.pan = (float) (double) v["pan"]; r.slv = (float) (double) v["slv"];
+        r.a = (float) (double) v["a"]; r.d = (float) (double) v["d"]; r.s = (float) (double) v["s"]; r.r = (float) (double) v["r"];
+        r.gate = v["gate"]; r.useEnv = v["useEnv"]; r.stopSec = v["stopSec"];
+        r.drvK = v["drvK"]; r.drvGain = (float) (double) v["drvGain"]; r.foldK = v["foldK"]; r.foldGain = (float) (double) v["foldGain"];
+        r.crushBits = v["crushBits"]; r.crushGain = (float) (double) v["crushGain"];
+        r.ftype = v["ftype"]; r.fq = (float) (double) v["fq"]; r.fc = (float) (double) v["fc"]; r.fStart = (float) (double) v["fStart"];
+        r.fTau = (float) (double) v["fTau"]; r.fComp = (float) (double) v["fComp"]; r.vtone = (float) (double) v["vtone"]; r.shelfDb = (float) (double) v["shelfDb"];
+        r.chokeOld = v["chokeOld"]; r.chokeTau = (float) (double) v["chokeTau"]; r.cap = v["cap"];
+        if ((bool) v["clk"]) { r.clk = &buf; r.clkRate = (double) v["clkRate"]; r.clkGain = (float) (double) v["clkGain"]; }
+        r.kfmHz = (float) (double) v["kfmHz"]; r.kfmI = (float) (double) v["kfmI"]; r.kfmTau = juce::jmax (.001f, (float) (double) v["kfmTau"]);
+        r.dcv = (float) (double) v["dcv"]; r.dcvT = (double) v["dcvT"];
+        eng.push (r);
+    }
+    if (auto* tr = js["tracks"].getArray()) for (auto& t : *tr) eng.setTrack (t["i"], (float) (double) t["vol"], (float) (double) t["hz"]);
+    juce::AudioBuffer<float> out;
+    eng.renderOffline (rate, 256, (int) (juce::String (argv[6]).getDoubleValue() * rate), out);
+    juce::MemoryOutputStream mo;
+    for (int i = 0; i < out.getNumSamples(); ++i) for (int c = 0; c < 2; ++c) { float x = out.getSample (c, i); mo.write (&x, 4); }
+    juce::File (argv[5]).replaceWithData (mo.getData(), mo.getDataSize());
+    printf ("late %d\n", eng.lateNotes());
+    return 0;
+}
