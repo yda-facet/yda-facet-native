@@ -1,4 +1,4 @@
-// Yda Facet 01 — native sound engine (stage 2, step 1)
+// Yda Facet 01 — native sound engine (stage 2: notes, insert EQ, SEND FX board)
 //
 // The screen still decides everything about a note (which sample, how loud, pitch, envelope, filter …) with its own code,
 // so the result keeps the same randomness and the same rules. It then hands the finished "recipe" of the note to this engine,
@@ -21,6 +21,8 @@
 #include <cmath>
 #include <map>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -119,6 +121,717 @@ struct Biquad
     }
 };
 
+} // namespace facet
+
+// Yda Facet 01 — the SEND FX board in the app (stage 2, step 3)
+//
+// The screen still owns the board: which effects sit in which slot, their knobs, how the cables run. It sends a "plan" of
+// the board (already in engine units: seconds, Hz, gains) and, for the REVERB, the very room (impulse response) it made, so
+// the app sounds like the screen. This file plays that plan, node for node like the browser builds it:
+//   track ─ fader ─ low-cut ─ insert ─┬─ ×(1−SEND) ─────────────────────────────────────────────┐
+//                                     └─ ×SEND → board IN → slots (dry ×(1−MIX) + effect ×MIX) → OUT ┴ → return clip → master
+// Effects in this step: DELAY (feedback loop with the tape-style limiter), REVERB (pre-delay → convolution with the screen's
+// room, normalised like the browser → tone low-pass), FILTER (LP / HP with its LFO). Any other effect keeps the track in the screen.
+// Like the screen: an effect switched off lets its tail ring and then sleeps; FX OFF (bypass) closes the way in and keeps the
+// tails ("trails"); a quiet board stops computing until something is sent again.
+namespace facet
+{
+//==============================================================================
+// A plain radix-2 FFT on split real / imaginary arrays.
+struct Fft
+{
+    int n = 0;
+    std::vector<int> rev;
+    std::vector<float> cs, sn;
+
+    void init (int N)
+    {
+        n = N; int lg = 0; while ((1 << lg) < N) ++lg;
+        rev.assign ((size_t) N, 0);
+        for (int i = 0; i < N; ++i) { int r = 0; for (int b = 0; b < lg; ++b) if (i & (1 << b)) r |= 1 << (lg - 1 - b); rev[(size_t) i] = r; }
+        cs.resize ((size_t) N / 2); sn.resize ((size_t) N / 2);
+        for (int k = 0; k < N / 2; ++k) { const double a = -2.0 * juce::MathConstants<double>::pi * k / N; cs[(size_t) k] = (float) std::cos (a); sn[(size_t) k] = (float) std::sin (a); }
+    }
+
+    void run (float* re, float* im, bool inverse) const
+    {
+        for (int i = 0; i < n; ++i) { const int r = rev[(size_t) i]; if (i < r) { std::swap (re[i], re[r]); std::swap (im[i], im[r]); } }
+        for (int len = 2; len <= n; len <<= 1)
+        {
+            const int half = len / 2, step = n / len;
+            for (int i = 0; i < n; i += len)
+                for (int j = 0; j < half; ++j)
+                {
+                    const float wr = cs[(size_t) (j * step)], wi = inverse ? -sn[(size_t) (j * step)] : sn[(size_t) (j * step)];
+                    const int a = i + j, b = a + half;
+                    const float xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+                }
+        }
+        if (inverse) { const float s = 1.f / (float) n; for (int i = 0; i < n; ++i) { re[i] *= s; im[i] *= s; } }
+    }
+};
+
+//==============================================================================
+// Zero-latency convolution of a stereo signal with a stereo room (left with left, right with right — the browser's
+// ConvolverNode for a 2-channel response). Three parts: the first 128 taps directly, taps 128…4095 in 128-sample FFT
+// blocks, the rest in 4096-sample FFT blocks. Left and right share one complex FFT (left real, right imaginary).
+// Built on the message thread (it allocates); the audio thread only runs process().
+struct ConvInst
+{
+    static constexpr int H = 128, B1 = 128, N1 = 256, T1 = 4096, B2 = 4096, N2 = 8192, M1 = N1 / 2 + 1, M2 = N2 / 2 + 1;
+
+    const Fft* f1 = nullptr; const Fft* f2 = nullptr;
+    int K1 = 0, K2 = 0;
+    std::vector<float> headRev[2];                 // first H taps, reversed
+    std::vector<float> h1r[2], h1i[2], h2r[2], h2i[2];
+    // state
+    std::vector<float> hist[2]; int hpos = 0;
+    std::vector<float> in1[2], in2[2];             // [previous block, current block]
+    std::vector<float> x1r[2], x1i[2], x2r[2], x2i[2]; int r1 = 0, r2 = 0;
+    std::vector<float> o1[2], o2[2];
+    std::vector<float> wr, wi;                     // scratch (N2)
+    int p1 = 0, p2 = 0;
+    bool any1 = false, any2 = false;
+
+    // `ir`: the room at `rate` (already resampled), `scale`: the browser's normalisation
+    void build (const std::vector<float> ir[2], float scale, const Fft& F1, const Fft& F2)
+    {
+        f1 = &F1; f2 = &F2;
+        const int len = (int) ir[0].size();
+        K1 = juce::jlimit (0, (T1 - H) / B1, (len - H + B1 - 1) / B1);
+        K2 = len > T1 ? (len - T1 + B2 - 1) / B2 : 0;
+        wr.assign ((size_t) N2, 0.f); wi.assign ((size_t) N2, 0.f);
+        for (int c = 0; c < 2; ++c)
+        {
+            auto tap = [&] (int k) { return k < len ? ir[c][(size_t) k] * scale : 0.f; };
+            headRev[c].assign ((size_t) H, 0.f);
+            for (int j = 0; j < H; ++j) headRev[c][(size_t) (H - 1 - j)] = tap (j);
+            h1r[c].assign ((size_t) (K1 * M1), 0.f); h1i[c].assign ((size_t) (K1 * M1), 0.f);
+            for (int k = 0; k < K1; ++k)
+            {
+                std::fill (wr.begin(), wr.begin() + N1, 0.f); std::fill (wi.begin(), wi.begin() + N1, 0.f);
+                for (int j = 0; j < B1; ++j) wr[(size_t) j] = tap (H + k * B1 + j);
+                F1.run (wr.data(), wi.data(), false);
+                for (int b = 0; b < M1; ++b) { h1r[c][(size_t) (k * M1 + b)] = wr[(size_t) b]; h1i[c][(size_t) (k * M1 + b)] = wi[(size_t) b]; }
+            }
+            h2r[c].assign ((size_t) (K2 * M2), 0.f); h2i[c].assign ((size_t) (K2 * M2), 0.f);
+            for (int k = 0; k < K2; ++k)
+            {
+                std::fill (wr.begin(), wr.end(), 0.f); std::fill (wi.begin(), wi.end(), 0.f);
+                for (int j = 0; j < B2; ++j) wr[(size_t) j] = tap (T1 + k * B2 + j);
+                F2.run (wr.data(), wi.data(), false);
+                for (int b = 0; b < M2; ++b) { h2r[c][(size_t) (k * M2 + b)] = wr[(size_t) b]; h2i[c][(size_t) (k * M2 + b)] = wi[(size_t) b]; }
+            }
+            hist[c].assign ((size_t) (2 * H), 0.f);
+            in1[c].assign ((size_t) (2 * B1), 0.f); in2[c].assign ((size_t) (2 * B2), 0.f);
+            x1r[c].assign ((size_t) (juce::jmax (1, K1) * M1), 0.f); x1i[c].assign ((size_t) (juce::jmax (1, K1) * M1), 0.f);
+            x2r[c].assign ((size_t) (juce::jmax (1, K2) * M2), 0.f); x2i[c].assign ((size_t) (juce::jmax (1, K2) * M2), 0.f);
+            o1[c].assign ((size_t) B1, 0.f); o2[c].assign ((size_t) B2, 0.f);
+        }
+    }
+
+    // adds g × (x ⊛ room) to outL/outR
+    void process (const float* inL, const float* inR, float* outL, float* outR, int n, const float* gain)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float x[2] = { inL[i], inR[i] };
+            float y[2];
+            for (int c = 0; c < 2; ++c)
+            {
+                float* h = hist[c].data();
+                h[hpos] = x[c]; h[hpos + H] = x[c];
+                const float* w = h + hpos + 1; const float* k = headRev[c].data();
+                float s = 0;
+                for (int j = 0; j < H; ++j) s += k[j] * w[j];
+                y[c] = s + o1[c][(size_t) p1] + o2[c][(size_t) p2];
+                in1[c][(size_t) (B1 + p1)] = x[c]; in2[c][(size_t) (B2 + p2)] = x[c];
+            }
+            hpos = (hpos + 1) % H;
+            outL[i] += y[0] * gain[i]; outR[i] += y[1] * gain[i];
+            if (++p1 == B1) { p1 = 0; stage (1); }
+            if (++p2 == B2) { p2 = 0; stage (2); }
+        }
+    }
+
+private:
+    void stage (int t)
+    {
+        const int B = t == 1 ? B1 : B2, N = t == 1 ? N1 : N2, M = t == 1 ? M1 : M2, K = t == 1 ? K1 : K2;
+        const Fft& F = t == 1 ? *f1 : *f2;
+        auto* in = t == 1 ? in1 : in2;
+        auto* xr = t == 1 ? x1r : x2r; auto* xi = t == 1 ? x1i : x2i;
+        auto* hr = t == 1 ? h1r : h2r; auto* hi = t == 1 ? h1i : h2i;
+        auto* o = t == 1 ? o1 : o2;
+        int& r = t == 1 ? r1 : r2;
+        bool& any = t == 1 ? any1 : any2;
+        if (K == 0) { for (int c = 0; c < 2; ++c) std::copy (in[c].begin() + B, in[c].end(), in[c].begin()); return; }
+        // is there anything in the frame (skip the work while silent)?
+        bool live = false;
+        for (int c = 0; c < 2 && ! live; ++c) for (int j = 0; j < 2 * B; ++j) if (in[c][(size_t) j] != 0.f) { live = true; break; }
+        r = (r + 1) % K;
+        if (live)
+        {
+            for (int j = 0; j < N; ++j) { wr[(size_t) j] = in[0][(size_t) j]; wi[(size_t) j] = in[1][(size_t) j]; }
+            F.run (wr.data(), wi.data(), false);
+            for (int b = 0; b < M; ++b)
+            {
+                const int nb = (N - b) % N;
+                const float zr = wr[(size_t) b], zi = wi[(size_t) b], cr = wr[(size_t) nb], ci = -wi[(size_t) nb];   // conj(Z[N−b])
+                xr[0][(size_t) (r * M + b)] = .5f * (zr + cr); xi[0][(size_t) (r * M + b)] = .5f * (zi + ci);
+                // −0.5i (Z − conj Z')
+                const float dr = zr - cr, di = zi - ci;
+                xr[1][(size_t) (r * M + b)] = .5f * di; xi[1][(size_t) (r * M + b)] = -.5f * dr;
+            }
+            any = true;
+        }
+        else
+            for (int c = 0; c < 2; ++c) { std::fill_n (xr[c].begin() + r * M, M, 0.f); std::fill_n (xi[c].begin() + r * M, M, 0.f); }
+        for (int c = 0; c < 2; ++c) std::copy (in[c].begin() + B, in[c].end(), in[c].begin());
+        if (! any) return;
+        // Y = Σ X(newest − k) · H(k)
+        std::fill (wr.begin(), wr.begin() + N, 0.f); std::fill (wi.begin(), wi.begin() + N, 0.f);
+        std::vector<float>& accL = accBuf (0, M); std::vector<float>& accLi = accBuf (1, M);
+        std::vector<float>& accR = accBuf (2, M); std::vector<float>& accRi = accBuf (3, M);
+        std::fill_n (accL.begin(), M, 0.f); std::fill_n (accLi.begin(), M, 0.f); std::fill_n (accR.begin(), M, 0.f); std::fill_n (accRi.begin(), M, 0.f);
+        bool nonzero = false;
+        for (int k = 0; k < K; ++k)
+        {
+            const int xs = ((r - k + K) % K) * M, hs = k * M;
+            for (int c = 0; c < 2; ++c)
+            {
+                const float* ar = xr[c].data() + xs; const float* ai = xi[c].data() + xs;
+                const float* br = hr[c].data() + hs; const float* bi = hi[c].data() + hs;
+                float* yR = (c == 0 ? accL : accR).data(); float* yI = (c == 0 ? accLi : accRi).data();
+                for (int b = 0; b < M; ++b) { yR[b] += ar[b] * br[b] - ai[b] * bi[b]; yI[b] += ar[b] * bi[b] + ai[b] * br[b]; }
+            }
+        }
+        for (int b = 0; b < M; ++b) if (accL[(size_t) b] != 0.f || accR[(size_t) b] != 0.f || accLi[(size_t) b] != 0.f || accRi[(size_t) b] != 0.f) { nonzero = true; break; }
+        if (! nonzero) { any = false; for (int c = 0; c < 2; ++c) std::fill (o[c].begin(), o[c].end(), 0.f); return; }
+        // W = YL + i·YR over the full spectrum, then one inverse FFT: real = left, imaginary = right
+        for (int b = 0; b < M; ++b)
+        {
+            const float lr = accL[(size_t) b], li = accLi[(size_t) b], rr = accR[(size_t) b], ri = accRi[(size_t) b];
+            wr[(size_t) b] = lr - ri; wi[(size_t) b] = li + rr;
+            if (b > 0 && b < N / 2) { wr[(size_t) (N - b)] = lr + ri; wi[(size_t) (N - b)] = -li + rr; }   // conj(YL) + i·conj(YR)
+        }
+        F.run (wr.data(), wi.data(), true);
+        for (int j = 0; j < B; ++j) { o[0][(size_t) j] = wr[(size_t) (B + j)]; o[1][(size_t) j] = wi[(size_t) (B + j)]; }
+    }
+
+    std::vector<float> acc[4];
+    std::vector<float>& accBuf (int k, int M) { if ((int) acc[k].size() < M) acc[k].resize ((size_t) M2); return acc[k]; }
+};
+
+//==============================================================================
+// One effect in one slot of one board — its own state (delay lines, room, filter) and the slot's dry / wet levels.
+struct FxProc
+{
+    enum { none = 0, delay = 1, reverb = 2, filter = 3 };
+    int type = none; double sr = 48000;
+    // slot
+    float dry = 1, wet = 0, dryT = 1, wetT = 0; bool inOn = false; juce::int64 tailEnd = -1; float wetTau = .02f;
+    // DELAY
+    std::vector<float> dl[2]; int dlN = 0, dlW = 0; float dlS = 0, dlST = 0, fb = 0, fbT = 0, lpF = 4500, lpFT = 4500; bool dlInit = false;
+    float fbq[2][128] {}; int fbW = 0;   // the loop re-enters one browser render block (128 samples) late
+    // REVERB
+    std::vector<float> pd[2]; int pdN = 0, pdW = 0; float pre = 0, preT = 0; float tone = 12000, toneT = 12000;
+    ConvInst* cv[2] { nullptr, nullptr }; float cg[2] { 0, 0 }, cgT[2] { 0, 0 }, cTau[2] { .05f, .35f }; juce::int64 oldUntil = -1; int cur = 0;
+    // FILTER
+    int ft = 1; float fF = 20000, fFT = 20000, fQ = 4, fQT = 4, lfoC = 0, lfoCT = 0, lfoHz = .5f; double ph = 0;
+    Biquad bq; bool bqInit = false;
+
+    void init (int t, double rate)
+    {
+        type = t; sr = rate;
+        if (t == delay) { dlN = (int) std::ceil (4.0 * rate) + 4; for (auto& d : dl) d.assign ((size_t) dlN, 0.f); }
+        if (t == reverb) { pdN = (int) std::ceil (.5 * rate) + 4; for (auto& d : pd) d.assign ((size_t) pdN, 0.f); }
+    }
+};
+
+struct FxSlotPlan { FxProc* proc = nullptr; int type = 0; bool on = false; float m = 0, tail = 0; float p[5] {}; ConvInst* ir = nullptr; int src[9] {}; int nSrc = 0; };
+struct FxBoardRt { float inG = 1; juce::int64 quiet = 0; bool asleep = false; };
+struct FxBoardPlan { int id = -1; FxBoardRt* rt = nullptr; int nSlots = 0; FxSlotPlan s[8]; int nBays = 0; int bay[4][9] {}; int bayN[4] {}; float bayG = 1; };
+struct FxPlan { bool on = true, kill = false; int nBoards = 0; FxBoardPlan b[8]; int gen = 0; };
+
+//==============================================================================
+class FxHost
+{
+public:
+    static constexpr int maxBoards = 8, maxSlots = 8;
+
+    FxHost() { F1.init (ConvInst::N1); F2.init (ConvInst::N2); resetTrackBoards(); }
+
+    // message thread (or before the device starts)
+    void prepare (double rate, int maxBlock)
+    {
+        {
+            const std::lock_guard<std::mutex> bl (buildMx);
+            if (rate != sr) { procs.clear(); rooms.clear(); boardsRt.clear(); }
+            sr = rate; mb = juce::jmax (64, maxBlock);
+            for (auto& b : bufs) b.assign ((size_t) (2 * mb), 0.f);
+            gainBuf.assign ((size_t) mb, 0.f);
+            clipDl[0].assign (512, 0.f); clipDl[1].assign (512, 0.f);
+            act = FxPlan(); actOk = false; ret = 1; byp = 0; retPeak = 0; offSince = -1; retClosed = false;
+        }
+        if (lastVar.isObject() && getBuf) build (lastVar);
+    }
+
+    // facetNatFx {on, kill, b:[{id, g, s:[{k, t, on, m, tail, src:[…], p:[…], ir}], o:[[src…]…]}]}
+    //   t: 1 DELAY p=[seconds, feedback, toneHz] · 2 REVERB p=[preDelaySec, toneHz] + ir (sample id) · 3 FILTER p=[1 LP | 2 HP, Hz, Q dB, LFO cents, LFO Hz] · 0 pass
+    //   src: −1 = the board's IN, j = the j-th slot of this list (slots come in signal order)
+    void setPlan (const juce::var& v, std::function<const SampleBuf* (int)> buf)
+    {
+        getBuf = std::move (buf); lastVar = v;
+        build (v);
+    }
+
+    int boardOf (int t) const { return t >= 0 && t < 32 ? trackBoard[t].load() : -1; }
+    void setTrackBoard (int t, int id) { if (t >= 0 && t < 32) trackBoard[t].store (id); }
+
+    // audio thread: sends[t] (stereo, n) for each track that sent something this block; L/R: the mix before the master
+    void render (const float* const* sendL, const float* const* sendR, const int* sendBoard, int nSend, float* L, float* R, int n, juce::int64 now)
+    {
+        if (dirty.load())
+        {
+            const juce::SpinLock::ScopedTryLockType sl (lock);
+            if (sl.isLocked()) { apply (next, now); act = next; actOk = true; dirty.store (false); }
+        }
+        if (! actOk) return;
+        n = juce::jmin (n, mb);
+        const double rate = sr;
+        const float k02 = cf (.02, rate);
+        float* cL = bufs[0].data(); float* cR = cL + mb;   // chain (all boards)
+        float* yL = bufs[1].data(); float* yR = yL + mb;   // bypass (all sends)
+        std::fill_n (cL, n, 0.f); std::fill_n (cR, n, 0.f); std::fill_n (yL, n, 0.f); std::fill_n (yR, n, 0.f);
+        bool anySend = false;
+        for (int k = 0; k < nSend; ++k) { juce::FloatVectorOperations::add (yL, sendL[k], n); juce::FloatVectorOperations::add (yR, sendR[k], n); anySend = true; }
+
+        for (int bi = 0; bi < act.nBoards; ++bi)
+        {
+            auto& B = act.b[bi]; auto* rt = B.rt; if (rt == nullptr) continue;
+            float* iL = bufs[2].data(); float* iR = iL + mb;
+            std::fill_n (iL, n, 0.f); std::fill_n (iR, n, 0.f);
+            bool in = false;
+            for (int k = 0; k < nSend; ++k) if (sendBoard[k] == B.id) { juce::FloatVectorOperations::add (iL, sendL[k], n); juce::FloatVectorOperations::add (iR, sendR[k], n); in = true; }
+            const float inT = act.on ? 1.f : 0.f;
+            if (in) for (int i = 0; i < n; ++i) { rt->inG += (inT - rt->inG) * k02; iL[i] *= rt->inG; iR[i] *= rt->inG; }
+            else rt->inG = rt->inG + (inT - rt->inG) * (1.f - std::pow (1.f - k02, (float) n));
+            if (! in && rt->asleep) continue;
+            if (in) { rt->asleep = false; rt->quiet = 0; }
+            // slots in signal order
+            for (int si = 0; si < B.nSlots; ++si)
+            {
+                auto& P = B.s[si];
+                float* sL = bufs[3 + si].data(); float* sR = sL + mb;
+                std::fill_n (sL, n, 0.f); std::fill_n (sR, n, 0.f);
+                for (int q = 0; q < P.nSrc; ++q)
+                {
+                    const int s = P.src[q];
+                    const float* a = s < 0 ? iL : (s < si ? bufs[3 + s].data() : nullptr);
+                    if (a == nullptr) continue;
+                    juce::FloatVectorOperations::add (sL, a, n); juce::FloatVectorOperations::add (sR, a + mb, n);
+                }
+                runSlot (P, sL, sR, n, now);
+            }
+            // bays → board out
+            float* oL = bufs[11].data(); float* oR = oL + mb;
+            std::fill_n (oL, n, 0.f); std::fill_n (oR, n, 0.f);
+            for (int o = 0; o < B.nBays; ++o)
+                for (int q = 0; q < B.bayN[o]; ++q)
+                {
+                    const int s = B.bay[o][q];
+                    const float* a = s < 0 ? iL : (s < B.nSlots ? bufs[3 + s].data() : nullptr);
+                    if (a == nullptr) continue;
+                    juce::FloatVectorOperations::addWithMultiply (oL, a, B.bayG, n); juce::FloatVectorOperations::addWithMultiply (oR, a + mb, B.bayG, n);
+                }
+            float pk = 0;
+            for (int i = 0; i < n; ++i) pk = juce::jmax (pk, std::abs (oL[i]), std::abs (oR[i]));
+            if (! in && pk < 1.0e-5f) { rt->quiet += n; if (rt->quiet > (juce::int64) (2 * rate)) rt->asleep = true; }
+            else rt->quiet = 0;
+            juce::FloatVectorOperations::add (cL, oL, n); juce::FloatVectorOperations::add (cR, oR, n);
+        }
+
+        // return: level (trails / kill) → soft safety clip (the browser oversamples it 2×: 128 samples later) ; bypass path
+        float chainPk = 0;
+        for (int i = 0; i < n; ++i) chainPk = juce::jmax (chainPk, std::abs (cL[i]), std::abs (cR[i]));
+        retPeak = juce::jmax (retPeak * (float) std::pow (.5, n / (.05 * rate)), chainPk);
+        float retT = 1, retTau = .02f;
+        if (! act.on)
+        {
+            if (act.kill) { retT = 0; retTau = .008f; }
+            else
+            {
+                if (offSince < 0) offSince = now;
+                if (retClosed || retPeak < 1.0e-3f || now - offSince > (juce::int64) (15 * rate)) { if (! retClosed) { retClosed = true; closeTau = now - offSince > (juce::int64) (15 * rate) ? .4f : .05f; } retT = 0; retTau = closeTau; }
+            }
+        }
+        else { offSince = -1; retClosed = false; }
+        const float kr = cf (retTau, rate);
+        if (chainPk > 0 || ret > 1.0e-6f) retQuiet = 0;
+        retLive = chainPk > 0 || retQuiet < 512;
+        retQuiet += n;
+        const float bypT = act.on ? 0.f : 1.f;
+        for (int i = 0; i < n; ++i)
+        {
+            ret += (retT - ret) * kr; byp += (bypT - byp) * k02;
+            for (int c = 0; c < 2; ++c)
+            {
+                const float x = (c == 0 ? cL[i] : cR[i]) * ret;
+                float* d = clipDl[c].data();
+                d[clipW] = x; d[clipW + 256] = x;
+                float z = 0;
+                if (retLive)
+                {
+                    const float* h = os2x(); const float* w = d + clipW + 256;   // w[−k] = x[n−k]
+                    for (int k = 0; k < 240; ++k) z += h[k] * w[-k];
+                }
+                float o = clip (z) + byp * (c == 0 ? yL[i] : yR[i]);
+                (c == 0 ? L : R)[i] += o;
+            }
+            clipW = (clipW + 1) & 255;
+        }
+        (void) anySend;
+    }
+
+private:
+    static float cf (double tau, double rate) { return (float) (1.0 - std::exp (-1.0 / (juce::jmax (1.0e-4, tau) * rate))); }
+
+    // the browser's 2× oversampled WaveShaper, in its clean region: one fixed filter (measured from the browser, centre tap at 128)
+    static const float* os2x()
+    {
+        static const float h[240] = {
+        0.000000000e+00f, 0.000000000e+00f, -3.240434654e-13f, 3.940333032e-12f, -1.925693112e-11f, 6.311225414e-11f,
+        -1.641630061e-10f, 3.673865032e-10f, -7.383078870e-10f, 1.368616886e-09f, -2.383298281e-09f, 3.947750182e-09f,
+        -6.276584252e-09f, 9.644254284e-09f, -1.439601993e-08f, 2.096104623e-08f, -2.986830117e-08f, 4.176393453e-08f,
+        -5.743157505e-08f, 7.781449263e-08f, -1.040412645e-07f, 1.374545899e-07f, -1.796435534e-07f, 2.324801684e-07f,
+        -2.981604652e-07f, 3.792494141e-07f, -4.787316499e-07f, 6.000676223e-07f, -7.472577579e-07f, 9.249101396e-07f,
+        -1.138319732e-06f, 1.393551798e-06f, -1.697536476e-06f, 2.058175568e-06f, -2.484453887e-06f, 2.986570564e-06f,
+        -3.576076608e-06f, 4.266031794e-06f, -5.071174769e-06f, 6.008121431e-06f, -7.095560477e-06f, 8.354500665e-06f,
+        -9.808528603e-06f, 1.148409183e-05f, -1.341082793e-05f, 1.562193006e-05f, -1.815454766e-05f, 2.105026624e-05f,
+        -2.435561328e-05f, 2.812266302e-05f, -3.240975730e-05f, 3.728228648e-05f, -4.281364454e-05f, 4.908635219e-05f,
+        -5.619344847e-05f, 6.424009371e-05f, -7.334580005e-05f, 8.364688256e-05f, -9.530030184e-05f, 1.084883934e-04f,
+        -1.234262345e-04f, 1.403730766e-04f, -1.596526272e-04f, 1.816977601e-04f, -2.072023744e-04f, 2.375977238e-04f,
+        -2.719191252e-04f, 3.099150126e-04f, -3.516233846e-04f, 3.974166248e-04f, -4.467863255e-04f, 5.005787898e-04f,
+        -5.589469220e-04f, 6.213569577e-04f, -6.886541087e-04f, 7.610043394e-04f, -8.378995699e-04f, 9.202458023e-04f,
+        -1.008417094e-03f, 1.101862363e-03f, -1.201252016e-03f, 1.306079066e-03f, -1.417068270e-03f, 1.533980394e-03f,
+        -1.656838140e-03f, 1.785955974e-03f, -1.920923387e-03f, 2.061647538e-03f, -2.208376536e-03f, 2.360716753e-03f,
+        -2.519038389e-03f, 2.682102204e-03f, -2.850414312e-03f, 3.023456666e-03f, -3.201255167e-03f, 3.382492869e-03f,
+        -3.568138345e-03f, 3.756476799e-03f, -3.947890073e-03f, 4.141545505e-03f, -4.336940183e-03f, 4.533452156e-03f,
+        -4.730841320e-03f, 4.927965929e-03f, -5.124224699e-03f, 5.319741904e-03f, -5.512822536e-03f, 5.703757051e-03f,
+        -5.891586188e-03f, 6.075054989e-03f, -6.254515611e-03f, 6.428310298e-03f, -6.595985615e-03f, 6.757605006e-03f,
+        -6.912254030e-03f, 7.058815681e-03f, -7.196982042e-03f, 7.326377090e-03f, -7.446303498e-03f, 7.556414348e-03f,
+        -7.656115340e-03f, 7.745317998e-03f, -7.823439664e-03f, 7.889824337e-03f, -7.944378885e-03f, 7.987177232e-03f,
+        -8.018277003e-03f, 8.036777726e-03f, 9.919574857e-01f, 8.036777726e-03f, -8.018278750e-03f, 7.987169083e-03f,
+        -7.944373647e-03f, 7.889826666e-03f, -7.823440246e-03f, 7.745315670e-03f, -7.656113594e-03f, 7.556417841e-03f,
+        -7.446304662e-03f, 7.326375926e-03f, -7.196982042e-03f, 7.058813353e-03f, -6.912255776e-03f, 6.757606752e-03f,
+        -6.595990271e-03f, 6.428312627e-03f, -6.254515611e-03f, 6.075059646e-03f, -5.891587352e-03f, 5.703755887e-03f,
+        -5.512820208e-03f, 5.319739575e-03f, -5.124225281e-03f, 4.927964183e-03f, -4.730841029e-03f, 4.533452156e-03f,
+        -4.336937855e-03f, 4.141545214e-03f, -3.947890655e-03f, 3.756476508e-03f, -3.568137472e-03f, 3.382493451e-03f,
+        -3.201255167e-03f, 3.023456666e-03f, -2.850414312e-03f, 2.682101913e-03f, -2.519037807e-03f, 2.360716899e-03f,
+        -2.208376245e-03f, 2.061647974e-03f, -1.920922950e-03f, 1.785956556e-03f, -1.656837994e-03f, 1.533980540e-03f,
+        -1.417068270e-03f, 1.306079212e-03f, -1.201251944e-03f, 1.101862508e-03f, -1.008417239e-03f, 9.202458750e-04f,
+        -8.378994971e-04f, 7.610041212e-04f, -6.886541087e-04f, 6.213568122e-04f, -5.589469583e-04f, 5.005786079e-04f,
+        -4.467863982e-04f, 3.974166975e-04f, -3.516233483e-04f, 3.099149762e-04f, -2.719191616e-04f, 2.375977419e-04f,
+        -2.072023563e-04f, 1.816976692e-04f, -1.596526272e-04f, 1.403730585e-04f, -1.234262436e-04f, 1.084883934e-04f,
+        -9.530030184e-05f, 8.364691894e-05f, -7.334579550e-05f, 6.424011644e-05f, -5.619343483e-05f, 4.908634764e-05f,
+        -4.281364454e-05f, 3.728228648e-05f, -3.240976184e-05f, 2.812266302e-05f, -2.435561100e-05f, 2.105026624e-05f,
+        -1.815455107e-05f, 1.562193120e-05f, -1.341082793e-05f, 1.148409069e-05f, -9.808527466e-06f, 8.354501233e-06f,
+        -7.095558772e-06f, 6.008120863e-06f, -5.071175906e-06f, 4.266031510e-06f, -3.576076324e-06f, 2.986570848e-06f,
+        -2.484453887e-06f, 2.058175426e-06f, -1.697536618e-06f, 1.393551230e-06f, -1.138319732e-06f, 9.249103528e-07f,
+        -7.472576868e-07f, 6.000676223e-07f, -4.787316144e-07f, 3.792493075e-07f, -2.981604652e-07f, 2.324801507e-07f,
+        -1.796435356e-07f, 1.374545899e-07f, -1.040412734e-07f, 7.781448375e-08f, -5.743157061e-08f, 4.176393453e-08f };
+        return h;
+    }
+
+    // the return's safety curve (clean up to 0.7, never past 1), sampled like the browser's 2049-point WaveShaper
+    static float clip (float x)
+    {
+        if (std::abs (x) < .7f) return x;
+        constexpr int N = 2049;
+        auto C = [] (int i) { const float u = (float) i / (N - 1) * 2.f - 1.f, au = std::abs (u); return std::copysign (au < .7f ? au : .7f + .3f * std::tanh ((au - .7f) / .3f), u); };
+        const float v = (x + 1.f) * .5f * (N - 1);
+        if (v <= 0) return C (0);
+        if (v >= N - 1) return C (N - 1);
+        const int k = (int) v; const float f = v - (float) k;
+        return C (k) * (1.f - f) + C (k + 1) * f;
+    }
+
+    // the DELAY's in-loop limiter: 0.4·tanh(x/0.4) on a 2049-point curve
+    static float dlsat (float x)
+    {
+        constexpr int N = 2049;
+        const float v = (x + 1.f) * .5f * (N - 1);
+        auto C = [] (int i) { const float u = (float) i / (N - 1) * 2.f - 1.f; return .4f * std::tanh (u / .4f); };
+        if (v <= 0) return C (0);
+        if (v >= N - 1) return C (N - 1);
+        const int k = (int) v; const float f = v - (float) k;
+        return C (k) * (1.f - f) + C (k + 1) * f;
+    }
+
+    void runSlot (FxSlotPlan& P, float* sL, float* sR, int n, juce::int64 now)
+    {
+        FxProc* f = P.proc;
+        if (f == nullptr) return;   // pass: dry = 1
+        const double rate = sr;
+        const float k02 = cf (.02, rate);
+        if (f->tailEnd >= 0 && now + n > f->tailEnd) { f->wetT = 0; f->wetTau = .05f; f->tailEnd = -1; }
+        const float kw = cf (f->wetTau, rate);
+        float* wL = bufs[12].data(); float* wR = wL + mb;
+        std::fill_n (wL, n, 0.f); std::fill_n (wR, n, 0.f);
+        const bool run = f->inOn || f->tailEnd >= 0 || f->wet > 1.0e-6f || f->wetT > 0;
+        if (run)
+        {
+            float* xL = bufs[13].data(); float* xR = xL + mb;
+            if (f->inOn) { std::copy_n (sL, n, xL); std::copy_n (sR, n, xR); }
+            else { std::fill_n (xL, n, 0.f); std::fill_n (xR, n, 0.f); }
+            if (f->type == FxProc::delay) runDelay (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::reverb) runReverb (*f, xL, xR, wL, wR, n, now);
+            else if (f->type == FxProc::filter) runFilter (*f, xL, xR, wL, wR, n);
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            f->dry += (f->dryT - f->dry) * k02; f->wet += (f->wetT - f->wet) * kw;
+            sL[i] = sL[i] * f->dry + wL[i] * f->wet;
+            sR[i] = sR[i] * f->dry + wR[i] * f->wet;
+        }
+    }
+
+    void runDelay (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr;
+        const float k05 = cf (.05, rate), k04 = cf (.04, rate);
+        for (int i = 0; i < n; ++i)
+        {
+            f.dlS += (f.dlST - f.dlS) * k05; f.fb += (f.fbT - f.fb) * k04;
+            const float lpPrev = f.lpF; f.lpF += (f.lpFT - f.lpF) * k04;
+            if (! f.bqInit || std::abs (f.lpF - lpPrev) > 1.0e-3f) { f.bq.set (1, f.lpF, -3.5, rate); f.bqInit = true; }
+            double rp = (double) f.dlW - (double) f.dlS; while (rp < 0) rp += f.dlN;
+            const int i1 = (int) rp; const float fr = (float) (rp - i1); const int i2 = (i1 + 1) % f.dlN;
+            for (int c = 0; c < 2; ++c)
+            {
+                auto& d = f.dl[c];
+                const float y = d[(size_t) i1] * (1.f - fr) + d[(size_t) i2] * fr;
+                const float l = f.bq.run (c, y);
+                (c == 0 ? yL : yR)[i] = l;
+                d[(size_t) f.dlW] = (c == 0 ? xL : xR)[i] + f.fbq[c][f.fbW];
+                f.fbq[c][f.fbW] = f.fb * dlsat (l);
+            }
+            f.dlW = (f.dlW + 1) % f.dlN; f.fbW = (f.fbW + 1) & 127;
+        }
+    }
+
+    void runReverb (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n, juce::int64 now)
+    {
+        const double rate = sr;
+        const float k04 = cf (.04, rate);
+        float* pL = bufs[14].data(); float* pR = pL + mb;
+        for (int i = 0; i < n; ++i)
+        {
+            f.pre += (f.preT - f.pre) * k04;
+            f.pd[0][(size_t) f.pdW] = xL[i]; f.pd[1][(size_t) f.pdW] = xR[i];
+            double rp = (double) f.pdW - (double) f.pre; while (rp < 0) rp += f.pdN;
+            const int i1 = (int) rp; const float fr = (float) (rp - i1); const int i2 = (i1 + 1) % f.pdN;
+            pL[i] = f.pd[0][(size_t) i1] * (1.f - fr) + f.pd[0][(size_t) i2] * fr;
+            pR[i] = f.pd[1][(size_t) i1] * (1.f - fr) + f.pd[1][(size_t) i2] * fr;
+            f.pdW = (f.pdW + 1) % f.pdN;
+        }
+        float* cL = bufs[15].data(); float* cR = cL + mb;
+        std::fill_n (cL, n, 0.f); std::fill_n (cR, n, 0.f);
+        if (f.oldUntil >= 0 && now > f.oldUntil) { f.cv[1 - f.cur] = nullptr; f.oldUntil = -1; }
+        for (int k = 0; k < 2; ++k)
+        {
+            float* g = gainBuf.data();
+            const float kk = cf (f.cTau[k], rate);
+            for (int i = 0; i < n; ++i) { f.cg[k] += (f.cgT[k] - f.cg[k]) * kk; g[i] = f.cg[k]; }
+            if (f.cv[k] != nullptr) f.cv[k]->process (pL, pR, cL, cR, n, g);
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            const float tPrev = f.tone; f.tone += (f.toneT - f.tone) * k04;
+            if (! f.bqInit || std::abs (f.tone - tPrev) > 1.0e-3f) { f.bq.set (1, f.tone, 1.0, rate); f.bqInit = true; }
+            yL[i] = f.bq.run (0, cL[i]); yR[i] = f.bq.run (1, cR[i]);
+        }
+    }
+
+    void runFilter (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr;
+        const float k02 = cf (.02, rate), k04 = cf (.04, rate);
+        for (int i = 0; i < n; ++i)
+        {
+            const float a = f.fF, b = f.fQ, c0 = f.lfoC;
+            f.fF += (f.fFT - f.fF) * k02; f.fQ += (f.fQT - f.fQ) * k04; f.lfoC += (f.lfoCT - f.lfoC) * k04;
+            float cents = 0;
+            if (std::abs (f.lfoC) > 1.0e-4f) { cents = f.lfoC * (float) std::sin (f.ph); f.ph += juce::MathConstants<double>::twoPi * f.lfoHz / rate; if (f.ph > juce::MathConstants<double>::twoPi) f.ph -= juce::MathConstants<double>::twoPi; }
+            if (! f.bqInit || cents != 0 || std::abs (f.fF - a) > 1.0e-3f || std::abs (f.fQ - b) > 1.0e-5f || f.lfoC != c0)
+            {
+                const double hz = juce::jmin (rate * .5, (double) f.fF * std::pow (2.0, cents / 1200.0));
+                if (f.ft == 1 && hz >= rate * .5) { f.bq.b0 = 1; f.bq.b1 = f.bq.b2 = f.bq.a1 = f.bq.a2 = 0; }
+                else f.bq.set (f.ft, hz, f.fQ, rate);
+                f.bqInit = true;
+            }
+            yL[i] = f.bq.run (0, xL[i]); yR[i] = f.bq.run (1, xR[i]);
+        }
+    }
+
+    // a new plan arrives on the audio thread: set the targets of every slot it names
+    void apply (FxPlan& P, juce::int64 now)
+    {
+        for (int bi = 0; bi < P.nBoards; ++bi)
+            for (int si = 0; si < P.b[bi].nSlots; ++si)
+            {
+                auto& s = P.b[bi].s[si]; auto* f = s.proc; if (f == nullptr) continue;
+                if (s.on)
+                {
+                    f->inOn = true; f->tailEnd = -1; f->dryT = 1.f - s.m; f->wetT = s.m; f->wetTau = .02f;
+                }
+                else
+                {
+                    f->dryT = 1; f->wetTau = .02f;
+                    if (f->inOn) { f->inOn = false; f->tailEnd = now + (juce::int64) (s.tail * sr); }
+                    else if (f->wet < 1.0e-6f && f->tailEnd < 0) f->wetT = 0;
+                }
+                if (f->type == FxProc::delay)
+                {
+                    f->dlST = (float) (s.p[0] * sr); f->fbT = s.p[1]; f->lpFT = s.p[2];
+                    if (! f->dlInit) { f->dlS = f->dlST; f->fb = f->fbT; f->lpF = f->lpFT; f->dlInit = true; }
+                }
+                else if (f->type == FxProc::reverb)
+                {
+                    f->preT = (float) (s.p[0] * sr); f->toneT = s.p[1];
+                    if (f->cv[f->cur] == nullptr && f->cv[1 - f->cur] == nullptr) { f->pre = f->preT; f->tone = f->toneT; }
+                    if (s.ir != nullptr && s.ir != f->cv[f->cur])
+                    {
+                        if (f->cv[f->cur] == nullptr) { f->cv[f->cur] = s.ir; f->cg[f->cur] = 1; f->cgT[f->cur] = 1; }
+                        else
+                        {
+                            const int nx = 1 - f->cur, old = f->cur;
+                            f->cv[nx] = s.ir; f->cg[nx] = 0; f->cgT[nx] = 1; f->cTau[nx] = .05f;
+                            f->cgT[old] = 0; f->cTau[old] = .35f; f->cur = nx; f->oldUntil = now + (juce::int64) (2.5 * sr);
+                        }
+                    }
+                }
+                else if (f->type == FxProc::filter)
+                {
+                    f->ft = (int) s.p[0] == 2 ? 2 : 1; f->fFT = s.p[1]; f->fQT = s.p[2]; f->lfoCT = s.p[3]; f->lfoHz = s.p[4];
+                    if (! f->bqInit) { f->fF = f->fFT; f->fQ = f->fQT; f->lfoC = f->lfoCT; }
+                }
+            }
+    }
+
+    void build (const juce::var& v)
+    {
+        const std::lock_guard<std::mutex> bl (buildMx);
+        FxPlan P; P.on = v.hasProperty ("on") ? (bool) v["on"] : true; P.kill = (bool) v["kill"];
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        std::map<juce::String, bool> used;
+        if (auto* bs = v["b"].getArray())
+            for (auto& bv : *bs)
+            {
+                if (P.nBoards >= maxBoards) break;
+                auto& B = P.b[P.nBoards];
+                B.id = (int) bv["id"]; B.bayG = bv.hasProperty ("g") ? (float) (double) bv["g"] : 1.f;
+                auto& rt = boardsRt[B.id]; if (rt == nullptr) rt = std::make_unique<FxBoardRt>(); B.rt = rt.get();
+                if (auto* ss = bv["s"].getArray())
+                    for (auto& sv : *ss)
+                    {
+                        if (B.nSlots >= maxSlots) break;
+                        auto& S = B.s[B.nSlots];
+                        S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
+                        if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
+                        if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 9) S.src[S.nSrc++] = (int) x;
+                        if (S.type >= 1 && S.type <= 3)
+                        {
+                            const juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
+                            auto& pp = procs[key];
+                            if (pp.p == nullptr) { pp.p = std::make_unique<FxProc>(); pp.p->init (S.type, sr); }
+                            pp.seen = now; used[key] = true; S.proc = pp.p.get();
+                            if (S.type == 2) S.ir = room (B.id, (int) sv["ir"], now);
+                            if (S.type == 2 && S.ir == nullptr) S.proc = nullptr;   // no room yet: pass
+                        }
+                        ++B.nSlots;
+                    }
+                if (auto* os = bv["o"].getArray())
+                    for (auto& ov : *os)
+                    {
+                        if (B.nBays >= 4) break;
+                        if (auto* a = ov.getArray()) for (auto& x : *a) if (B.bayN[B.nBays] < 9) B.bay[B.nBays][B.bayN[B.nBays]++] = (int) x;
+                        ++B.nBays;
+                    }
+                ++P.nBoards;
+            }
+        // procs and rooms no longer named are kept for 10 s (the audio thread may still hold them until it takes this plan)
+        for (auto it = procs.begin(); it != procs.end();) { if (! used.count (it->first) && now - it->second.seen > 10000) it = procs.erase (it); else ++it; }
+        for (auto it = rooms.begin(); it != rooms.end();) { if (now - it->second.seen > 10000 && ! roomUsed (P, it->second.c.get())) it = rooms.erase (it); else ++it; }
+        const juce::SpinLock::ScopedLockType sl (lock);
+        P.gen = ++gen; next = P; dirty.store (true);
+    }
+
+    static bool roomUsed (const FxPlan& P, const ConvInst* c)
+    {
+        for (int b = 0; b < P.nBoards; ++b) for (int s = 0; s < P.b[b].nSlots; ++s) if (P.b[b].s[s].ir == c) return true;
+        return false;
+    }
+
+    // the screen's room (sample `id`) for one board: resampled to the engine rate, normalised like the browser's ConvolverNode
+    // (1 / RMS power, −58 dB calibration, × 44100 / rate), built once — the audio thread then only runs it
+    ConvInst* room (int board, int id, double now)
+    {
+        if (id <= 0 || ! getBuf) return nullptr;
+        const juce::String key = juce::String (board) + ":" + juce::String (id);
+        if (auto it = rooms.find (key); it != rooms.end()) { it->second.seen = now; return it->second.c.get(); }
+        const SampleBuf* b = getBuf (id);
+        if (b == nullptr || b->data.getNumSamples() < 1) return nullptr;
+        const int ch = b->data.getNumChannels(), len0 = b->data.getNumSamples();
+        const double ratio = b->sampleRate / sr;
+        const int len = juce::jmax (1, (int) std::llround (len0 / ratio));
+        std::vector<float> ir[2];
+        for (int c = 0; c < 2; ++c)
+        {
+            const float* d = b->data.getReadPointer (juce::jmin (c, ch - 1));
+            ir[c].resize ((size_t) len);
+            if (std::abs (ratio - 1.0) < 1.0e-9) std::copy (d, d + len0, ir[c].begin());
+            else for (int i = 0; i < len; ++i) { const double x = i * ratio; const int k = (int) x; const float f = (float) (x - k); ir[c][(size_t) i] = k + 1 < len0 ? d[k] * (1.f - f) + d[k + 1] * f : (k < len0 ? d[k] : 0.f); }
+        }
+        double pw = 0;
+        for (int c = 0; c < 2; ++c) for (float x : ir[c]) pw += (double) x * x;
+        pw = std::sqrt (pw / (2.0 * len));
+        if (! std::isfinite (pw) || pw < .000125) pw = .000125;
+        const float scale = (float) (1.0 / pw * std::pow (10.0, -58.0 / 20.0) * 44100.0 / sr);
+        auto c = std::make_unique<ConvInst>();
+        c->build (ir, scale, F1, F2);
+        auto* raw = c.get();
+        rooms[key] = { std::move (c), now };
+        return raw;
+    }
+
+    struct ProcE { std::unique_ptr<FxProc> p; double seen = 0; };
+    struct RoomE { std::unique_ptr<ConvInst> c; double seen = 0; };
+    std::map<juce::String, ProcE> procs;
+    std::map<juce::String, RoomE> rooms;
+    std::map<int, std::unique_ptr<FxBoardRt>> boardsRt;
+    std::function<const SampleBuf* (int)> getBuf;
+    juce::var lastVar;
+    Fft F1, F2;
+    std::mutex buildMx;
+    juce::SpinLock lock; FxPlan next; std::atomic<bool> dirty { false }; int gen = 0;
+    FxPlan act; bool actOk = false;
+    double sr = 48000; int mb = 512;
+    std::vector<float> bufs[16];
+    std::vector<float> gainBuf = std::vector<float> (8192, 0.f);
+    std::vector<float> clipDl[2]; int clipW = 0;
+    juce::int64 retQuiet = 0; bool retLive = true;
+    float ret = 1, byp = 0, retPeak = 0, closeTau = .05f; juce::int64 offSince = -1; bool retClosed = false;
+    std::atomic<int> trackBoard[32] {};
+public:
+    void resetTrackBoards() { for (auto& t : trackBoard) t.store (-1); }
+};
+} // namespace facet
+
+namespace facet
+{
 //==============================================================================
 struct Voice
 {
@@ -152,8 +865,10 @@ struct Track
 {
     static constexpr int maxVoices = 16;
     Voice voices[maxVoices];
-    std::atomic<float> vol { .9f }, hz { 10.f };
-    float volNow = .9f, hzNow = -1;
+    std::atomic<float> vol { .9f }, hz { 10.f }, wet { 0.f };
+    float volNow = .9f, hzNow = -1, wetNow = 0;
+    bool wasBusy = false, sending = false;
+    juce::AudioBuffer<float> snd;   // what goes to the SEND board this block
     Biquad hp;
     // kick → bass dip: target values applied at given absolute samples
     struct DuckEv { juce::int64 at; float depth; };
@@ -267,12 +982,18 @@ public:
         dkFifo.finishedWrite (1);
     }
 
-    void setTrack (int t, float vol, float hz)
+    // wet: the track's FX SEND (0…1), board: which SEND board it feeds (−1: none in the app)
+    void setTrack (int t, float vol, float hz, float wet = 0, int board = -1)
     {
         if (t < 0 || t >= numTracks) return;
         tracks[t].vol.store (vol);
         tracks[t].hz.store (hz);
+        tracks[t].wet.store (wet);
+        fx.setTrackBoard (t, board);
     }
+
+    // the SEND board plan (the SEND FX board above); getBuf finds the samples the screen sent (the REVERB rooms)
+    void setFx (const juce::var& v, std::function<const SampleBuf* (int)> getBuf) { fx.setPlan (v, std::move (getBuf)); }
 
     // Offline rendering for tests: pretend a device at `rate` and render `n` samples into `out` (stereo).
     void renderOffline (double rate, int blockSize, int total, juce::AudioBuffer<float>& out)
@@ -319,7 +1040,8 @@ private:
         sr.store (rate);
         latMs.store (latencySamples * 1000.0 / rate);
         maxBlock = juce::jmax (blockSize, 64);
-        for (auto& t : tracks) { t.out.setSize (2, maxBlock * 2); t.hzNow = -1; }
+        for (auto& t : tracks) { t.out.setSize (2, maxBlock * 2); t.snd.setSize (2, maxBlock * 2); t.hzNow = -1; }
+        fx.prepare (rate, maxBlock * 2);
         sampleNow = 0; clkBase = -1;
     }
 
@@ -327,7 +1049,7 @@ private:
     void renderBlock (float* const* outs, int numOut, int n, double audibleMs)
     {
         const double rate = sr.load();
-        if (n > maxBlock) { for (auto& t : tracks) t.out.setSize (2, n); maxBlock = n; }
+        if (n > maxBlock) { for (auto& t : tracks) { t.out.setSize (2, n); t.snd.setSize (2, n); } maxBlock = n; fx.prepare (rate, n); }
         const double off = haveClock.load() ? clockOff.load() : 0.0;
         // browser ms → engine sample
         auto toSample = [&] (double whenMs) -> juce::int64
@@ -385,6 +1107,7 @@ private:
         for (int i = 0; i < numTracks; ++i)
         {
             auto& t = tracks[i];
+            t.wasBusy = t.busy;
             t.busy = false;
             for (auto& v : t.voices) if (v.active) { t.busy = true; ++voices; }
             if (t.busy || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
@@ -427,11 +1150,20 @@ private:
         float* L = numOut > 0 ? outs[0] : nullptr;
         float* R = numOut > 1 ? outs[1] : nullptr;
         if (L == nullptr) { sampleNow += n; return; }
+        const float* sL[numTracks]; const float* sR[numTracks]; int sB[numTracks]; int ns = 0;
         for (int k = 0; k < nb; ++k)
         {
             auto& t = tracks[busyList[k]];
             juce::FloatVectorOperations::add (L, t.out.getReadPointer (0), n);
             if (R) juce::FloatVectorOperations::add (R, t.out.getReadPointer (1), n);
+            if (t.sending) { sL[ns] = t.snd.getReadPointer (0); sR[ns] = t.snd.getReadPointer (1); sB[ns] = fx.boardOf (busyList[k]); ++ns; }
+        }
+        // SEND board(s) → return → into the mix before the master (like the browser's fxOut → master)
+        {
+            float* fr = R != nullptr ? R : scratchR.data();
+            if (R == nullptr && (int) scratchR.size() < n) scratchR.resize ((size_t) n);
+            fx.render (sL, sR, sB, ns, L, R != nullptr ? R : scratchR.data(), n, sampleNow);
+            (void) fr;
         }
         const float mg = mGain.load() / .8f;   // the screen's sample level (0.8 by default) — master() has the 0.8 in it
         for (int i = 0; i < n; ++i)
@@ -539,6 +1271,24 @@ private:
             R[i] = t.hp.run (1, R[i] * g);
         }
         insert (t, L, R, n, rate);
+
+        // FX SEND: dry ×(1 − SEND) to the mix, ×SEND to the board (both smoothed 15 ms like the browser's faders)
+        {
+            const float wT = t.wet.load();
+            if (! t.wasBusy) t.wetNow = wT;
+            const bool toBoard = fx.boardOf (ti) >= 0;
+            t.sending = toBoard && (wT > 0 || t.wetNow > 1.0e-6f);
+            if (wT > 0 || t.wetNow > 1.0e-6f)
+            {
+                float* xL = t.snd.getWritePointer (0); float* xR = t.snd.getWritePointer (1);
+                for (int i = 0; i < n; ++i)
+                {
+                    t.wetNow += (wT - t.wetNow) * vc;
+                    if (t.sending) { xL[i] = L[i] * t.wetNow; xR[i] = R[i] * t.wetNow; }
+                    L[i] *= 1.f - t.wetNow; R[i] *= 1.f - t.wetNow;
+                }
+            }
+        }
 
         // forget duck events that are done
         int keep = 0;
@@ -758,6 +1508,8 @@ private:
     juce::int64 sampleNow = 0;
     int maxBlock = 512, blockN = 0; double blockRate = 48000.0;
     Track tracks[numTracks];
+    FxHost fx;
+    std::vector<float> scratchR = std::vector<float> (4096, 0.f);
     int nWorkers = 0;
     std::vector<std::unique_ptr<Worker>> workers;
 
