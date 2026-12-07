@@ -35,6 +35,7 @@ int main (int argc, char** argv)
                 for (auto& x : *q["b"].getArray()) { e.type[e.n] = (int) x[0]; e.f[e.n] = (float) (double) x[1]; e.q[e.n] = (float) (double) x[2]; e.g[e.n] = (float) (double) x[3]; ++e.n; }
                 e.out = (float) (double) q["out"];
                 if (auto* d = q["dk"].getArray(); d != nullptr && d->size() >= 2) { e.dk = true; e.dkF = (float) (double) (*d)[0]; e.dkQ = (float) (double) (*d)[1]; }
+                if (auto* c = q["cmp"].getArray(); c != nullptr && c->size() >= 5) { e.cmp = true; e.cth = (float) (double) (*c)[0]; e.cra = (float) (double) (*c)[1]; e.cat = (float) (double) (*c)[2]; e.cre = (float) (double) (*c)[3]; e.cmk = (float) (double) (*c)[4]; }
                 eng.setEq ((int) q["i"], e);
             }
         if (auto* dks = js["dks"].getArray())
