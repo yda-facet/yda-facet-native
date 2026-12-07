@@ -9,6 +9,7 @@
 //        sent as finished recipes and played on the Mac's output, tracks spread over several cores; the rest stays in the screen
 // 0.5.0  the app sound also plays a track's insert EQ and its frequency ducker
 // 0.5.1  fewer dropouts: helper cores only when one core is really busy, and the audio thread never waits for a helper that has not started
+// 0.6.0  the SEND FX board in the app (DELAY, REVERB with the screen's own room, FILTER), so tracks with FX SEND can play here too
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -410,7 +411,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.5.1',engine:2,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.6.0',engine:3,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -499,7 +500,8 @@ static const char* userScript = R"JS(
 //   facetNatSample {id,i,n,ch,sr,len,data}  a sample in pieces (float32, channel after channel, base64) → facetNatHave {id}
 //   facetNatVoice {v:[[…]]}    finished notes (fixed field order, see onVoices)
 //   facetNatDuck {d:[[track, whenMs, depth]]}
-//   facetNatTracks {t:[[i, vol, hz]], m}
+//   facetNatTracks {t:[[i, vol, hz, send, board]], m}
+//   facetNatFx {on, kill, b:[…]}  the SEND FX board(s) — see FxHost in NativeEngine.h
 //   facetNatEq {i, b, out, dk}   a track's insert EQ and frequency ducker;  facetNatDk {d:[[track, whenMs, gainDb, release]]}
 //   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
 // While on, facetNatStat {cpu, voices, late, lat, sr} goes back twice a second.
@@ -609,7 +611,8 @@ public:
         if (auto* arr = v["t"].getArray())
             for (auto& e : *arr)
                 if (auto* a = e.getArray(); a != nullptr && a->size() >= 3)
-                    engine->setTrack ((int) (*a)[0], (float) (double) (*a)[1], (float) (double) (*a)[2]);
+                    engine->setTrack ((int) (*a)[0], (float) (double) (*a)[1], (float) (double) (*a)[2],
+                                      a->size() >= 5 ? (float) (double) (*a)[3] : 0.f, a->size() >= 5 ? (int) (*a)[4] : -1);
         if (v.hasProperty ("m")) engine->setMaster ((float) (double) v["m"]);
     }
 
@@ -638,6 +641,13 @@ public:
             for (auto& e : *arr)
                 if (auto* a = e.getArray(); a != nullptr && a->size() >= 4)
                     engine->pushDk ({ (int) (*a)[0], (double) (*a)[1], (float) (double) (*a)[2], (float) (double) (*a)[3] });
+    }
+
+    // facetNatFx: the SEND FX board plan (REVERB rooms are samples sent with facetNatSample)
+    void onFx (const juce::var& v)
+    {
+        if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
+        engine->setFx (v, [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
     }
 
     void onPing (const juce::var& v)
@@ -697,6 +707,7 @@ public:
                      .withEventListener ("facetNatEq",     [this] (juce::var v) { nat.onEq (v); })
                      .withEventListener ("facetNatDk",     [this] (juce::var v) { nat.onDk (v); })
                      .withEventListener ("facetNatClock",  [this] (juce::var v) { nat.onClock (v); })
+                     .withEventListener ("facetNatFx",     [this] (juce::var v) { nat.onFx (v); })
                      .withEventListener ("facetTest", [] (juce::var v)
                      {
                          supportDir().getChildFile ("boot.txt").appendText ("test " + juce::JSON::toString (v, true) + "\n");
