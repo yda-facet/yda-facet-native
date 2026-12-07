@@ -11,6 +11,7 @@
 // 0.5.1  fewer dropouts: helper cores only when one core is really busy, and the audio thread never waits for a helper that has not started
 // 0.6.0  the SEND FX board in the app (DELAY, REVERB with the screen's own room, FILTER), so tracks with FX SEND can play here too
 // 0.7.0  the track strip in the app: LOW / HIGH, RING and CHAOS (METAL, NATURE, AMBIENT, with WILD re-rolls and ring-outs)
+// 0.8.0  the insert compressor in the app (the browser's dynamics compressor kernel, 6 ms look-ahead, knee 6 dB)
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -412,7 +413,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.7.0',engine:4,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.8.0',engine:5,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -504,7 +505,7 @@ static const char* userScript = R"JS(
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…]}  the SEND FX board(s) — see FxHost in NativeEngine.h
 //   facetNatStrip {i, on, lo, hi, ring, rhz}   a track's strip;  facetNatCx {i, w, q, chp, tail, st:[…]}  a CHAOS (re)build at time w
-//   facetNatEq {i, b, out, dk}   a track's insert EQ and frequency ducker;  facetNatDk {d:[[track, whenMs, gainDb, release]]}
+//   facetNatEq {i, b, out, dk, cmp}   a track's insert EQ, frequency ducker and compressor [threshold, ratio, attack s, release s, make-up];  facetNatDk {d:[[track, whenMs, gainDb, release]]}
 //   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
 // While on, facetNatStat {cpu, voices, late, lat, sr} goes back twice a second.
 class NatBridge final : private juce::Timer
@@ -632,6 +633,7 @@ public:
                 }
         e.out = v.hasProperty ("out") ? (float) (double) v["out"] : 1.f;
         if (auto* d = v["dk"].getArray(); d != nullptr && d->size() >= 2) { e.dk = true; e.dkF = (float) (double) (*d)[0]; e.dkQ = (float) (double) (*d)[1]; }
+        if (auto* c = v["cmp"].getArray(); c != nullptr && c->size() >= 5) { e.cmp = true; e.cth = (float) (double) (*c)[0]; e.cra = (float) (double) (*c)[1]; e.cat = (float) (double) (*c)[2]; e.cre = (float) (double) (*c)[3]; e.cmk = (float) (double) (*c)[4]; }
         engine->setEq ((int) v["i"], e);
     }
 
