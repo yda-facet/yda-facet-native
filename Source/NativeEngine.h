@@ -17,6 +17,7 @@
 
 #pragma once
 #include <JuceHeader.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <map>
@@ -861,6 +862,180 @@ struct InsertEq
     bool dk = false; float dkF = 55, dkQ = .7f;
 };
 
+//==============================================================================
+// TRACK STRIP CHAOS (stage 2, step 4) — the screen's CHAOS worklet, line for line (METAL / NATURE / AMBIENT; the screen measured
+// it sample-identical to its node version, which is what plays there). The screen draws the random values (WILD included) and
+// sends each stage's numbers, so the app builds the very same stage. Each stage ends in the soft limiter; the last one can delay
+// the right channel (CHAOS width).
+struct CxDL
+{
+    std::vector<float> b[2]; int n = 0, w = 0;
+    void init (double sec, double sr) { n = (int) std::ceil (sec * sr) + 4; b[0].assign ((size_t) n, 0.f); b[1].assign ((size_t) n, 0.f); w = 0; }
+    inline float rd (int ch, double d) const { double p = w - d; while (p < 0) p += n; const int i = (int) p; const float f = (float) (p - i); const int j = i + 1 >= n ? 0 : i + 1; const auto& B = b[ch]; return B[(size_t) i] + (B[(size_t) j] - B[(size_t) i]) * f; }
+    inline void wr (int ch, float x) { b[ch][(size_t) w] = x; }
+    inline void adv() { if (++w >= n) w = 0; }
+};
+struct CxFQ
+{
+    float b[2][128] {}; int i = 0;
+    inline float fx (int ch, float v) { const float o = b[ch][i]; b[ch][i] = v; return o; }
+    inline void fa() { if (++i >= 128) i = 0; }
+};
+struct CxBQ   // the worklet's own biquad: lp / hp (Q in dB), bp (Q plain), pk
+{
+    int type = 0; double f = 1000, Q = .7, G = 0, b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; double z[2][4] {};
+    void set (int ty, double fr, double q, double sr, double g = 0) { type = ty; G = g; setF (fr, q, sr); }
+    void setF (double fr, double q, double sr)
+    {
+        const double ny = sr / 2; fr = juce::jmax (10.0, juce::jmin (ny * .999, fr)); f = fr; Q = q;
+        const double w = 2 * juce::MathConstants<double>::pi * fr / sr, cs = std::cos (w), sn = std::sin (w);
+        double B0, B1, B2, A0, A1, A2, al;
+        if (type == 0 || type == 1) { al = sn / (2 * std::pow (10.0, q / 20)); if (type == 0) { B0 = (1 - cs) / 2; B1 = 1 - cs; B2 = B0; } else { B0 = (1 + cs) / 2; B1 = -(1 + cs); B2 = B0; } A0 = 1 + al; A1 = -2 * cs; A2 = 1 - al; }
+        else if (type == 2) { al = sn / (2 * q); B0 = al; B1 = 0; B2 = -al; A0 = 1 + al; A1 = -2 * cs; A2 = 1 - al; }
+        else { const double A = std::pow (10.0, G / 40); al = sn / (2 * q); B0 = 1 + al * A; B1 = -2 * cs; B2 = 1 - al * A; A0 = 1 + al / A; A1 = -2 * cs; A2 = 1 - al / A; }
+        b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
+    }
+    inline float run (int ch, double x) { double* zz = z[ch]; const double y = b0 * x + b1 * zz[0] + b2 * zz[1] - a1 * zz[2] - a2 * zz[3]; zz[1] = zz[0]; zz[0] = x; zz[3] = zz[2]; zz[2] = y; return (float) y; }
+};
+
+struct CxStage
+{
+    enum { metal = 0, nature = 1, ambient = 2 };
+    int m = ambient; double A = 0, fb = 0, ph = 0;
+    // METAL
+    struct Comb { CxDL D; double d = 1; CxBQ lp; CxFQ F; };
+    std::vector<Comb> combs; CxBQ hp; double rf = 0;
+    // NATURE
+    struct Band { double f = 0, Q = 1, dep = 0, r = 0; bool sine = false; CxBQ q; double ph = 0; };
+    std::vector<Band> bands; CxDL D; double dd = 1; int cnt = 0; CxFQ F;
+    // AMBIENT
+    struct Line { CxDL D; double d = 1, r = 0, ph = 0, pan = 0; CxBQ f; CxFQ F; };
+    std::vector<Line> lines; CxBQ lp;
+};
+
+struct CxChain
+{
+    std::vector<CxStage> st;
+    int chp = 0; CxDL cpb;
+    float ig = 0, g = 1, gT = 1, gTau = .2f; juce::int64 fadeAt = -1; bool fast = false;
+    std::atomic<bool> done { false };
+
+    static float lim (float x)   // LIMC: 1024 points of tanh(1.6x)/tanh(1.6)
+    {
+        constexpr int N = 1024;
+        auto C = [] (int i) { const double u = i / 511.5 - 1; return (float) (std::tanh (u * 1.6) / std::tanh (1.6)); };
+        const float v = (x + 1.f) / 2.f * (N - 1);
+        if (v <= 0) return C (0);
+        if (v >= N - 1) return C (N - 1);
+        const int i = (int) v; const float f = v - (float) i; const float a = C (i);
+        return a + (C (i + 1) - a) * f;
+    }
+    static void pan (double p, float L, float R, float& oL, float& oR)
+    {
+        if (p <= 0) { const double x = p + 1, gl = std::cos (x * juce::MathConstants<double>::pi / 2), gr = std::sin (x * juce::MathConstants<double>::pi / 2); oL = (float) (L + R * gl); oR = (float) (R * gr); return; }
+        const double gl = std::cos (p * juce::MathConstants<double>::pi / 2), gr = std::sin (p * juce::MathConstants<double>::pi / 2); oL = (float) (L * gl); oR = (float) (R + L * gr);
+    }
+
+    // one sample through every stage (the worklet's process loop)
+    void run (float& L, float& R, double sr)
+    {
+        for (size_t si = 0; si < st.size(); ++si)
+        {
+            auto& s = st[si]; const double A = s.A; const bool last = si + 1 == st.size();
+            float wL = 0, wR = 0, dL = L, dR = R;
+            if (s.m == CxStage::metal)
+            {
+                float bL = 0, bR = 0;
+                for (auto& k : s.combs)
+                {
+                    for (int ch = 0; ch < 2; ++ch) { const float x = ch ? R : L, o = k.D.rd (ch, k.d), f = k.lp.run (ch, o); k.D.wr (ch, x + k.F.fx (ch, (float) (f * s.fb))); if (ch) bR += f; else bL += f; }
+                    k.D.adv(); k.F.fa();
+                }
+                const double rm = std::sin (2 * juce::MathConstants<double>::pi * s.ph) * .7 * A; s.ph += s.rf / sr; if (s.ph >= 1) s.ph -= 1;
+                bL += (float) (L * rm); bR += (float) (R * rm); bL *= .32f; bR *= .32f;
+                wL = (float) (s.hp.run (0, bL) * A * 1.2); wR = (float) (s.hp.run (1, bR) * A * 1.2);
+                dL = (float) (L * (1 - A * .8)); dR = (float) (R * (1 - A * .8));
+            }
+            else if (s.m == CxStage::nature)
+            {
+                if ((s.cnt++ & 7) == 0)
+                    for (auto& b : s.bands)
+                    {
+                        const double lv = b.sine ? std::sin (2 * juce::MathConstants<double>::pi * b.ph) : (b.ph < .25 ? 4 * b.ph : b.ph < .75 ? 2 - 4 * b.ph : 4 * b.ph - 4);
+                        b.q.setF (b.f + lv * b.dep, b.q.Q, sr);
+                    }
+                for (auto& b : s.bands) { b.ph += b.r / sr; if (b.ph >= 1) b.ph -= 1; }
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float x = ch ? R : L; float bus = 0;
+                    for (auto& b : s.bands) bus += b.q.run (ch, x);
+                    bus *= 1.8f;
+                    const float o = s.D.rd (ch, s.dd), h = s.hp.run (ch, o);
+                    s.D.wr (ch, bus + s.F.fx (ch, (float) (h * s.fb)));
+                    const float w = (float) ((bus + h * .6) * A); if (ch) wR = w; else wL = w;
+                }
+                s.D.adv(); s.F.fa();
+                dL = (float) (L * (1 - A * .7)); dR = (float) (R * (1 - A * .7));
+            }
+            else
+            {
+                const float lL = s.lp.run (0, L), lR = s.lp.run (1, R); float mL = 0, mR = 0;
+                for (auto& k : s.lines)
+                {
+                    const double md = std::sin (2 * juce::MathConstants<double>::pi * k.ph) * .003 * sr; k.ph += k.r / sr; if (k.ph >= 1) k.ph -= 1;
+                    const double d = juce::jmax (1.0, k.d + md);
+                    const float oL = k.D.rd (0, d), oR = k.D.rd (1, d), fL = k.f.run (0, oL), fR = k.f.run (1, oR);
+                    k.D.wr (0, lL + k.F.fx (0, (float) (fL * s.fb))); k.D.wr (1, lR + k.F.fx (1, (float) (fR * s.fb))); k.D.adv(); k.F.fa();
+                    float pL, pR; pan (k.pan, fL, fR, pL, pR); mL += pL; mR += pR;
+                }
+                wL = (float) (mL * .3 * A * .75); wR = (float) (mR * .3 * A * .75);
+                dL = (float) (L * (1 - A * .55)); dR = (float) (R * (1 - A * .55));
+            }
+            float sL = dL + wL, sR = dR + wR;
+            if (last && chp > 0) { cpb.wr (1, sR); sR = cpb.rd (1, chp); cpb.adv(); }
+            L = lim (sL); R = lim (sR);
+        }
+    }
+
+    // facetNatCx stage list → a chain (message thread: it allocates)
+    static std::unique_ptr<CxChain> fromVar (const juce::var& v, double sr)
+    {
+        auto c = std::make_unique<CxChain>();
+        const double chp = (double) v["chp"];
+        c->chp = chp > 0 ? juce::jmax (1, (int) std::lround (chp * .016 * sr)) : 0;
+        if (c->chp) c->cpb.init (.05, sr);
+        if (auto* a = v["st"].getArray())
+            for (auto& sv : *a)
+            {
+                CxStage s; const juce::String m = sv["m"].toString(); s.A = (double) sv["A"]; s.fb = (double) sv["fb"];
+                if (m == "METAL")
+                {
+                    s.m = CxStage::metal; s.rf = (double) sv["rf"];
+                    if (auto* cs = sv["combs"].getArray()) for (auto& k : *cs) { CxStage::Comb cb; cb.D.init (.1, sr); cb.d = juce::jmax (1.0, sr / (double) k[0]); cb.lp.set (0, (double) k[1], -3.5, sr); s.combs.push_back (std::move (cb)); }
+                    s.hp.set (1, 160, .7, sr);
+                }
+                else if (m == "NATURE")
+                {
+                    s.m = CxStage::nature;
+                    if (auto* bs = sv["bands"].getArray()) for (auto& k : *bs) { CxStage::Band b; b.f = k[0]; b.Q = k[1]; b.dep = k[2]; b.r = k[3]; b.sine = (bool) k[4]; b.q.set (2, b.f, b.Q, sr); s.bands.push_back (b); }
+                    s.D.init (2.2, sr); s.dd = juce::jmax (1.0, (double) sv["dly"] * sr); s.hp.set (1, 650, -3.5, sr);
+                }
+                else if (m == "AMBIENT")
+                {
+                    s.m = CxStage::ambient; s.lp.set (0, (double) sv["lpf"], .6, sr);
+                    int k = 0;
+                    if (auto* ls = sv["lines"].getArray()) for (auto& x : *ls) { CxStage::Line l; l.D.init (2.2, sr); l.d = juce::jmax (1.0, (double) x[0] * sr); l.r = x[1]; l.pan = (k++ % 2) ? -.75 : .75; l.f.set (0, (double) sv["lf"], -3.5, sr); s.lines.push_back (std::move (l)); }
+                }
+                else continue;
+                c->st.push_back (std::move (s));
+            }
+        return c;
+    }
+};
+
+struct StripSet { float lo = 0, hi = 0, ring = 0, rhz = 20; };
+struct CxEvent { int track; double whenMs; CxChain* chain; bool quick; float tail; };
+
 struct Track
 {
     static constexpr int maxVoices = 16;
@@ -869,6 +1044,13 @@ struct Track
     float volNow = .9f, hzNow = -1, wetNow = 0;
     bool wasBusy = false, sending = false;
     juce::AudioBuffer<float> snd;   // what goes to the SEND board this block
+    // strip (LOW / HIGH, RING, CHAOS): settings from the message thread under the lock; CHAOS stages arrive as timed events
+    juce::SpinLock stripLock; StripSet stripNext; std::atomic<bool> stripDirty { false }; std::atomic<bool> stripWant { false };
+    StripSet stripT; bool stripOn = false, stripInit = false; float loNow = 0, hiNow = 0, ringNow = 0, rhzNow = 20; double ringPh = 0;
+    Biquad loBq, hiBq; float dryNow = 1;
+    CxChain* cx = nullptr; CxChain* fading[8] {}; bool fadingOld[8] {}; int nFading = 0;
+    CxEvent pend[8] {}; juce::int64 pendAt[8] {}; int nPend = 0;
+    juce::int64 quiet = 0; bool stripSleep = false;
     Biquad hp;
     // kick → bass dip: target values applied at given absolute samples
     struct DuckEv { juce::int64 at; float depth; };
@@ -982,6 +1164,37 @@ public:
         dkFifo.finishedWrite (1);
     }
 
+    // the track strip: LOW / HIGH shelves (dB), RING amount and Hz; `on` = the strip is in use at all
+    void setStrip (int t, const StripSet& v, bool on)
+    {
+        if (t < 0 || t >= numTracks) return;
+        { const juce::SpinLock::ScopedLockType sl (tracks[t].stripLock); tracks[t].stripNext = v; }
+        tracks[t].stripWant.store (on); tracks[t].stripDirty.store (true);
+    }
+
+    // a CHAOS stage (re)build for a track at `whenMs` (an empty stage list = CHAOS off from then). quick: a knob moved
+    // (the old stage leaves in 0.12 s); otherwise a WILD re-roll on a hit (the old one rings out up to 1.2 s / its tail).
+    void pushCx (int t, double whenMs, const juce::var& v)
+    {
+        if (t < 0 || t >= numTracks) return;
+        reapCx();
+        auto c = CxChain::fromVar (v, sr.load());
+        CxChain* raw = c->st.empty() ? nullptr : c.get();
+        if (raw != nullptr) { const std::lock_guard<std::mutex> l (cxMx); cxOwned.push_back (std::move (c)); }
+        int s1, n1, s2, n2;
+        cxFifo.prepareToWrite (1, s1, n1, s2, n2);
+        if (n1 + n2 < 1) return;
+        cxRing[(size_t) (n1 > 0 ? s1 : s2)] = { t, whenMs, raw, (bool) v["q"], (float) (double) v["tail"] };
+        cxFifo.finishedWrite (1);
+    }
+
+    // message thread: free the stages the audio thread has finished with
+    void reapCx()
+    {
+        const std::lock_guard<std::mutex> l (cxMx);
+        cxOwned.erase (std::remove_if (cxOwned.begin(), cxOwned.end(), [] (const std::unique_ptr<CxChain>& c) { return c->done.load(); }), cxOwned.end());
+    }
+
     // wet: the track's FX SEND (0…1), board: which SEND board it feeds (−1: none in the app)
     void setTrack (int t, float vol, float hz, float wet = 0, int board = -1)
     {
@@ -1041,6 +1254,7 @@ private:
         latMs.store (latencySamples * 1000.0 / rate);
         maxBlock = juce::jmax (blockSize, 64);
         for (auto& t : tracks) { t.out.setSize (2, maxBlock * 2); t.snd.setSize (2, maxBlock * 2); t.hzNow = -1; }
+        for (auto& t : tracks) { if (t.cx) t.cx->done.store (true); for (int k = 0; k < t.nFading; ++k) t.fading[k]->done.store (true); t.cx = nullptr; t.nFading = 0; t.nPend = 0; t.stripInit = false; t.dryNow = 1; }
         fx.prepare (rate, maxBlock * 2);
         sampleNow = 0; clkBase = -1;
     }
@@ -1101,6 +1315,16 @@ private:
         }
         dkFifo.finishedRead (n1 + n2);
 
+        cxFifo.prepareToRead (cxFifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k)
+        {
+            const auto& e = cxRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
+            auto& t = tracks[e.track];
+            if (t.nPend < 8) { t.pend[t.nPend] = e; t.pendAt[t.nPend] = juce::jmax (sampleNow, toSample (e.whenMs)); ++t.nPend; }
+            t.stripSleep = false;
+        }
+        cxFifo.finishedRead (n1 + n2);
+
         // which tracks have work
         int busyList[numTracks]; int nb = 0;
         int voices = 0;
@@ -1110,7 +1334,7 @@ private:
             t.wasBusy = t.busy;
             t.busy = false;
             for (auto& v : t.voices) if (v.active) { t.busy = true; ++voices; }
-            if (t.busy || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
+            if (t.busy || t.nPend > 0 || t.nFading > 0 || (t.cx != nullptr && ! t.stripSleep) || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
         }
         nVoices.store (voices);
 
@@ -1252,6 +1476,7 @@ private:
         juce::FloatVectorOperations::clear (L, n); juce::FloatVectorOperations::clear (R, n);
 
         for (auto& v : t.voices) if (v.active) renderVoice (v, L, R, n, rate);
+        strip (t, L, R, n, rate);
 
         // strip: volume (smoothed like setTargetAtTime 15 ms) → role low-cut → kick duck
         const float volT = t.vol.load(), hz = t.hz.load();
@@ -1294,6 +1519,72 @@ private:
         int keep = 0;
         for (int k = 0; k < t.nDucks; ++k) if (t.ducks[k].at >= sampleNow + n) t.ducks[keep++] = t.ducks[k];
         t.nDucks = keep;
+    }
+
+    // voices → LOW / HIGH shelves → RING → CHAOS (dry 1 without CHAOS, 0 with it) → the track fader (the browser's strip)
+    void strip (Track& t, float* L, float* R, int n, double rate)
+    {
+        if (t.stripDirty.load())
+        {
+            const juce::SpinLock::ScopedTryLockType sl (t.stripLock);
+            if (sl.isLocked()) { t.stripT = t.stripNext; t.stripOn = t.stripWant.load(); t.stripDirty.store (false); if (! t.stripInit) { t.loNow = t.stripT.lo; t.hiNow = t.stripT.hi; t.ringNow = t.stripT.ring; t.rhzNow = t.stripT.rhz; } }
+        }
+        if (! t.stripOn && t.cx == nullptr && t.nFading == 0 && t.nPend == 0) return;
+        bool voices = false; for (auto& v : t.voices) if (v.active) { voices = true; break; }
+        if (voices) { t.stripSleep = false; t.quiet = 0; }
+        const float k015 = (float) (1.0 - std::exp (-1.0 / (.015 * rate)));
+        float pk = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const juce::int64 s = sampleNow + i;
+            for (int k = 0; k < t.nPend; ++k)
+                if (t.pendAt[k] == s) cxSwitch (t, t.pend[k], s, rate);
+            const float lo0 = t.loNow, hi0 = t.hiNow;
+            t.loNow += (t.stripT.lo - t.loNow) * k015; t.hiNow += (t.stripT.hi - t.hiNow) * k015;
+            t.ringNow += (t.stripT.ring - t.ringNow) * k015; t.rhzNow += (t.stripT.rhz - t.rhzNow) * k015;
+            if (! t.stripInit || std::abs (t.loNow - lo0) > 1.0e-4f) t.loBq.set (5, 180, 0, rate, t.loNow);
+            if (! t.stripInit || std::abs (t.hiNow - hi0) > 1.0e-4f) t.hiBq.set (4, 4500, 0, rate, t.hiNow);
+            t.stripInit = true;
+            float x = L[i], y = R[i];
+            if (std::abs (t.loNow) > 1.0e-4f) { x = t.loBq.run (0, x); y = t.loBq.run (1, y); }
+            if (std::abs (t.hiNow) > 1.0e-4f) { x = t.hiBq.run (0, x); y = t.hiBq.run (1, y); }
+            if (t.ringNow > 1.0e-5f)
+            {
+                const float rg = (1.f - t.ringNow) + t.ringNow * (float) std::sin (juce::MathConstants<double>::twoPi * t.ringPh);
+                t.ringPh += t.rhzNow / rate; if (t.ringPh >= 1) t.ringPh -= 1;
+                x *= rg; y *= rg;
+            }
+            float oL = x * t.dryNow, oR = y * t.dryNow;
+            if (t.cx != nullptr) { float a = x * t.cx->ig, b = y * t.cx->ig; t.cx->run (a, b, rate); oL += a * t.cx->g; oR += b * t.cx->g; }
+            for (int k = 0; k < t.nFading; ++k)
+            {
+                auto* c = t.fading[k];
+                if (c->fadeAt >= 0 && s >= c->fadeAt) c->g += (c->gT - c->g) * (float) (1.0 - std::exp (-1.0 / (c->gTau * rate)));
+                float a = 0, b = 0; c->run (a, b, rate); oL += a * c->g; oR += b * c->g;
+            }
+            L[i] = oL; R[i] = oR;
+            pk = juce::jmax (pk, std::abs (oL), std::abs (oR));
+        }
+        // finished events, finished fades
+        { int keep = 0; for (int k = 0; k < t.nPend; ++k) if (t.pendAt[k] >= sampleNow + n) { t.pend[keep] = t.pend[k]; t.pendAt[keep] = t.pendAt[k]; ++keep; } t.nPend = keep; }
+        { int keep = 0; for (int k = 0; k < t.nFading; ++k) { auto* c = t.fading[k]; if (c->fadeAt >= 0 && sampleNow + n > c->fadeAt && c->g < 1.0e-5f) c->done.store (true); else { t.fading[keep] = c; t.fadingOld[keep] = t.fadingOld[k]; ++keep; } } t.nFading = keep; }
+        // a strip with no notes and nothing left ringing for a second stops computing (the browser unplugs it after its tail)
+        if (! voices && pk < 1.0e-6f) { t.quiet += n; if (t.quiet > (juce::int64) rate) t.stripSleep = true; } else t.quiet = 0;
+    }
+
+    void cxSwitch (Track& t, const CxEvent& e, juce::int64 s, double rate)
+    {
+        // at most one old stage rings out: earlier ones fade out fast
+        for (int k = 0; k < t.nFading; ++k) if (t.fadingOld[k]) { t.fading[k]->gT = 0; t.fading[k]->gTau = .02f; t.fading[k]->fadeAt = s; t.fadingOld[k] = false; }
+        if (t.cx != nullptr)
+        {
+            const float rt = e.quick ? .12f : juce::jmin (1.2f, e.tail), tc = e.quick ? .06f : .2f;
+            t.cx->ig = 0; t.cx->gT = 0; t.cx->gTau = tc; t.cx->fadeAt = s + (juce::int64) (rt * rate);
+            if (t.nFading < 8) { t.fading[t.nFading] = t.cx; t.fadingOld[t.nFading] = ! e.quick; ++t.nFading; }
+            else t.cx->done.store (true);
+        }
+        t.cx = e.chain;
+        if (t.cx != nullptr) { t.cx->ig = 1; t.cx->g = 1; t.dryNow = 0; } else t.dryNow = 1;
     }
 
     // insert EQ + frequency ducker, after the role low-cut (the browser order: fader → low-cut → insert → kick duck; the duck is a gain, so its place does not matter)
@@ -1519,6 +1810,9 @@ private:
     std::vector<Recipe> ring = std::vector<Recipe> (4096);
     juce::AbstractFifo dkFifo { 256 };
     std::vector<DkHit> dkRing = std::vector<DkHit> (256);
+    juce::AbstractFifo cxFifo { 128 };
+    std::vector<CxEvent> cxRing = std::vector<CxEvent> (128);
+    std::mutex cxMx; std::vector<std::unique_ptr<CxChain>> cxOwned;
     juce::AbstractFifo duckFifo { 256 };
     std::vector<Duck> duckRing = std::vector<Duck> (256);
 };
