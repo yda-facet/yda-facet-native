@@ -860,6 +860,7 @@ struct InsertEq
     int type[maxBands] {}; float f[maxBands] {}, q[maxBands] {}, g[maxBands] {};
     float out = 1;
     bool dk = false; float dkF = 55, dkQ = .7f;
+    bool cmp = false; float cth = -24, cra = 4, cat = .003f, cre = .25f, cmk = 1;   // the insert compressor (threshold dB, ratio, attack s, release s, make-up linear)
 };
 
 //==============================================================================
@@ -1033,6 +1034,123 @@ struct CxChain
     }
 };
 
+//==============================================================================
+// The browser's DynamicsCompressorNode (the Web Audio "dynamics compressor kernel"): 6 ms look-ahead, a static curve with a
+// soft knee (k found by bisection), a detector with fast saturation release, attack / adaptive release computed every 32
+// samples, a sine warp of the gain and the automatic make-up gain (full range gain ^ −0.6). Stereo shares one detector.
+struct CompKernel
+{
+    static constexpr int kDiv = 32, kBuf = 1024, kMask = kBuf - 1;
+    float buf[2][kBuf] {};
+    int rd = 0, wr = 0, preFrames = -1, divPos = 0;
+    float detectorAverage = 1, compressorGain = 1, maxAttackDiffDb = -1;   // at rest (the screen's compressor has been running in silence long before the first note)
+    // per-division values
+    float envelopeRate = 1, scaledDesired = 1, totalMul = 1, satReleaseFrames = 1;
+    // static curve
+    float dbThreshold = -1000, dbKnee = -1, ratio = -1, linearThreshold = 0, slope = 1, kneeThresholdDb = 0, kneeThreshold = 0, ykneeThresholdDb = 0, K = 1;
+
+    static float d2l (float db) { return std::pow (10.f, .05f * db); }
+    static float l2d (float x) { return 20.f * std::log10 (x); }
+    float kneeCurve (float x, float k) const { if (x < linearThreshold) return x; return linearThreshold + (1 - std::exp (-k * (x - linearThreshold))) / k; }
+    float saturate (float x, float k) const
+    {
+        if (x < kneeThreshold) return kneeCurve (x, k);
+        const float xDb = l2d (x), yDb = ykneeThresholdDb + slope * (xDb - kneeThresholdDb);
+        return d2l (yDb);
+    }
+    float slopeAt (float x, float k) const
+    {
+        if (x < linearThreshold) return 1;
+        const float x2 = x * 1.001f, xDb = l2d (x), x2Db = l2d (x2), yDb = l2d (kneeCurve (x, k)), y2Db = l2d (kneeCurve (x2, k));
+        return (y2Db - yDb) / (x2Db - xDb);
+    }
+    float kAtSlope (float desired) const
+    {
+        const float x = d2l (dbThreshold + dbKnee);
+        float minK = .1f, maxK = 10000, k = 5;
+        for (int i = 0; i < 15; ++i) { const float s = slopeAt (x, k); if (s < desired) maxK = k; else minK = k; k = std::sqrt (minK * maxK); }
+        return k;
+    }
+    float curve (float th, float kn, float ra)
+    {
+        if (th != dbThreshold || kn != dbKnee || ra != ratio)
+        {
+            dbThreshold = th; linearThreshold = d2l (th); dbKnee = kn; ratio = ra; slope = 1 / ra;
+            const float k = kAtSlope (1 / ra);
+            kneeThresholdDb = th + kn; kneeThreshold = d2l (kneeThresholdDb); ykneeThresholdDb = l2d (kneeCurve (kneeThreshold, k));
+            K = k;
+        }
+        return K;
+    }
+
+    // one division's envelope (the kernel's outer loop)
+    void division (double sr, float th, float ra, float attack, float release, float post)
+    {
+        const float k = curve (th, 6.f, ra);
+        const float fullRangeGain = saturate (1, k);
+        const float makeup = std::pow (1 / fullRangeGain, .6f);
+        totalMul = post * makeup;   // dB post gain 0, effect blend 1
+        const float attackFrames = juce::jmax (.001f, attack) * (float) sr, releaseFrames = (float) sr * release;
+        satReleaseFrames = .0025f * (float) sr;
+        const float y1 = releaseFrames * .09f, y2 = releaseFrames * .16f, y3 = releaseFrames * .42f, y4 = releaseFrames * .98f;
+        const float kA = .9999999999999998f * y1 + 1.8432219684323923e-16f * y2 - 1.9373394351676423e-16f * y3 + 8.824516011816245e-18f * y4;
+        const float kB = -1.5788320352845888f * y1 + 2.3305837032074286f * y2 - .9141194204840429f * y3 + .1623677525612032f * y4;
+        const float kC = .5334142869106424f * y1 - 1.272736789213631f * y2 + .9258856042207512f * y3 - .18656310191776226f * y4;
+        const float kD = .08783463138207234f * y1 - .1694162967925622f * y2 + .08588057951595272f * y3 - .00429891410546283f * y4;
+        const float kE = -.042416883008123074f * y1 + .1115693827987602f * y2 - .09764676325265872f * y3 + .03218336823883186f * y4;
+        if (! std::isfinite (detectorAverage)) detectorAverage = 1;
+        const float desired = detectorAverage;
+        scaledDesired = std::asin (desired) / juce::MathConstants<float>::halfPi;
+        const bool releasing = scaledDesired > compressorGain;
+        float diffDb = l2d (compressorGain / scaledDesired);
+        if (releasing)
+        {
+            maxAttackDiffDb = -1;
+            if (! std::isfinite (diffDb)) diffDb = -1;
+            float x = juce::jlimit (-12.f, 0.f, diffDb); x = .25f * (x + 12);
+            const float x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
+            const float rf = kA + kB * x + kC * x2 + kD * x3 + kE * x4;
+            envelopeRate = d2l (5.f / rf);
+        }
+        else
+        {
+            if (! std::isfinite (diffDb)) diffDb = 1;
+            if (maxAttackDiffDb == -1 || maxAttackDiffDb < diffDb) maxAttackDiffDb = diffDb;
+            const float eff = juce::jmax (.5f, maxAttackDiffDb);
+            envelopeRate = 1 - std::pow (.25f / eff, 1 / attackFrames);
+        }
+    }
+
+    // th dB, ratio, attack s, release s, post (linear make-up after the node)
+    void process (float* L, float* R, int n, double sr, float th, float ra, float attack, float release, float post)
+    {
+        const int pf = juce::jmin (kBuf - 1, (int) (.006 * sr));
+        if (pf != preFrames) { preFrames = pf; std::memset (buf, 0, sizeof (buf)); rd = 0; wr = pf; }
+        const float k = curve (th, 6.f, ra);
+        for (int i = 0; i < n; ++i)
+        {
+            if (divPos == 0) division (sr, th, ra, attack, release, post);
+            const float l = L[i], r = R[i];
+            buf[0][wr] = l; buf[1][wr] = r;
+            const float in = juce::jmax (std::abs (l), std::abs (r));
+            const float shaped = saturate (in, k);
+            const float att = in <= .0001f ? 1.f : shaped / in;
+            float attDb = -l2d (att); attDb = juce::jmax (2.f, attDb);
+            const float satRate = d2l (attDb / satReleaseFrames) - 1;
+            const float rate = att > detectorAverage ? satRate : 1;
+            detectorAverage += (att - detectorAverage) * rate;
+            detectorAverage = juce::jmin (1.f, detectorAverage);
+            if (! std::isfinite (detectorAverage)) detectorAverage = 1;
+            if (envelopeRate < 1) compressorGain += (scaledDesired - compressorGain) * envelopeRate;
+            else { compressorGain *= envelopeRate; compressorGain = juce::jmin (1.f, compressorGain); }
+            const float g = std::sin (juce::MathConstants<float>::halfPi * compressorGain) * totalMul;
+            L[i] = buf[0][rd] * g; R[i] = buf[1][rd] * g;
+            rd = (rd + 1) & kMask; wr = (wr + 1) & kMask;
+            if (++divPos == kDiv) divPos = 0;
+        }
+    }
+};
+
 struct StripSet { float lo = 0, hi = 0, ring = 0, rhz = 20; };
 struct CxEvent { int track; double whenMs; CxChain* chain; bool quick; float tail; };
 
@@ -1062,6 +1180,7 @@ struct Track
     juce::SpinLock eqLock; InsertEq eqNext; std::atomic<bool> eqDirty { false };
     InsertEq eqT, eqNow; Biquad eqBq[InsertEq::maxBands]; bool eqOn = false; float outNow = 1;
     Biquad dkBq; float dkGain = 0; double dkCoefS = 0;
+    CompKernel comp; float mkNow = 1; bool compWas = false; juce::int64 compHold = 0;
     struct DkEv { juce::int64 at; float g, r; };
     DkEv dks[8]; int nDks = 0; float dkTarget = 0, dkTau = .003f; juce::int64 dkBackAt = -1; float dkBackTau = .04f;
 };
@@ -1334,7 +1453,7 @@ private:
             t.wasBusy = t.busy;
             t.busy = false;
             for (auto& v : t.voices) if (v.active) { t.busy = true; ++voices; }
-            if (t.busy || t.nPend > 0 || t.nFading > 0 || (t.cx != nullptr && ! t.stripSleep) || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
+            if (t.busy || t.compHold > 0 || t.nPend > 0 || t.nFading > 0 || (t.cx != nullptr && ! t.stripSleep) || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
         }
         nVoices.store (voices);
 
@@ -1477,6 +1596,7 @@ private:
 
         for (auto& v : t.voices) if (v.active) renderVoice (v, L, R, n, rate);
         strip (t, L, R, n, rate);
+        { bool any = false; for (auto& v : t.voices) if (v.active) { any = true; break; } if (any && t.eqT.cmp) t.compHold = (juce::int64) (.05 * rate); else t.compHold = juce::jmax<juce::int64> (0, t.compHold - n); }
 
         // strip: volume (smoothed like setTargetAtTime 15 ms) → role low-cut → kick duck
         const float volT = t.vol.load(), hz = t.hz.load();
@@ -1600,7 +1720,7 @@ private:
                 if (shapeChanged || ! t.eqOn) { t.eqNow = t.eqT; for (int k = 0; k < t.eqT.n; ++k) { t.eqBq[k] = Biquad(); t.eqBq[k].set (t.eqT.type[k], t.eqT.f[k], t.eqT.q[k], rate, t.eqT.g[k]); } t.outNow = t.eqT.out; }
                 if (t.eqT.dk && ! t.eqNow.dk) { t.dkBq = Biquad(); t.dkGain = 0; }
                 t.eqNow.dk = t.eqT.dk; t.eqNow.dkF = t.eqT.dkF; t.eqNow.dkQ = t.eqT.dkQ;
-                t.eqOn = t.eqT.n > 0 || t.eqT.dk || std::abs (t.eqT.out - 1.f) > 1.0e-4f;
+                t.eqOn = t.eqT.n > 0 || t.eqT.dk || t.eqT.cmp || std::abs (t.eqT.out - 1.f) > 1.0e-4f;
             }
         }
         if (! t.eqOn) return;
@@ -1646,6 +1766,16 @@ private:
             t.nDks = keep;
         }
         else t.nDks = 0;
+
+        // insert compressor (after EQ and ducker, like the browser's insert), then its make-up gain (20 ms glide)
+        if (t.eqT.cmp)
+        {
+            if (! t.compWas) { t.comp = CompKernel(); t.mkNow = t.eqT.cmk; t.compWas = true; }
+            t.comp.process (L, R, n, rate, t.eqT.cth, t.eqT.cra, t.eqT.cat, t.eqT.cre, 1.f);
+            const float km = (float) (1.0 - std::exp (-1.0 / (.02 * rate)));
+            for (int i = 0; i < n; ++i) { t.mkNow += (t.eqT.cmk - t.mkNow) * km; L[i] *= t.mkNow; R[i] *= t.mkNow; }
+        }
+        else t.compWas = false;
     }
 
     static inline float shape (const Recipe& r, float x)
