@@ -1151,6 +1151,17 @@ struct CompKernel
     }
 };
 
+// LOOP BAKE (stage 2, step 6): a track the screen sees left alone plays two recorded takes of its loop (voices + strip, before the
+// fader) instead of computing them; the fader, low-cut, insert and SEND stay live. Buffers are made on the message thread.
+struct BakeData
+{
+    int L = 0; juce::int64 b0 = 0; int state = 0;   // 0 waiting for the loop start, 1 recording take A, 2 take B, 3 playing
+    int take = 0, pos = 0; float g = 1, gT = 1; bool fading = false;
+    std::vector<float> buf[2][2];
+    std::atomic<bool> done { false };
+};
+struct BakeEvent { int track; double whenMs; BakeData* data; };
+
 struct StripSet { float lo = 0, hi = 0, ring = 0, rhz = 20; };
 struct CxEvent { int track; double whenMs; CxChain* chain; bool quick; float tail; };
 
@@ -1181,6 +1192,7 @@ struct Track
     InsertEq eqT, eqNow; Biquad eqBq[InsertEq::maxBands]; bool eqOn = false; float outNow = 1;
     Biquad dkBq; float dkGain = 0; double dkCoefS = 0;
     CompKernel comp; float mkNow = 1; bool compWas = false; juce::int64 compHold = 0;
+    BakeData* bake = nullptr; BakeData* bakeOut = nullptr;   // bakeOut: a take fading out after the track went live again
     struct DkEv { juce::int64 at; float g, r; };
     DkEv dks[8]; int nDks = 0; float dkTarget = 0, dkTau = .003f; juce::int64 dkBackAt = -1; float dkBackTau = .04f;
 };
@@ -1307,11 +1319,35 @@ public:
         cxFifo.finishedWrite (1);
     }
 
+    // the screen saw this track left alone: record two takes of its loop (loopSec) from the loop that starts at whenMs, then play them.
+    // on = false: back to live at once (the takes fade out in ~12 ms, like the screen's auto-freeze).
+    void setBake (int t, bool on, double whenMs, double loopSec)
+    {
+        if (t < 0 || t >= numTracks) return;
+        reapCx();
+        BakeData* raw = nullptr;
+        if (on)
+        {
+            const int L = (int) std::lround (loopSec * sr.load());
+            if (L < 64 || L > (int) (20.0 * sr.load())) return;
+            auto b = std::make_unique<BakeData>(); b->L = L;
+            for (auto& tk : b->buf) for (auto& c : tk) c.assign ((size_t) L, 0.f);
+            raw = b.get();
+            const std::lock_guard<std::mutex> l (cxMx); bakeOwned.push_back (std::move (b));
+        }
+        int s1, n1, s2, n2;
+        bakeFifo.prepareToWrite (1, s1, n1, s2, n2);
+        if (n1 + n2 < 1) return;
+        bakeRing[(size_t) (n1 > 0 ? s1 : s2)] = { t, whenMs, raw };
+        bakeFifo.finishedWrite (1);
+    }
+
     // message thread: free the stages the audio thread has finished with
     void reapCx()
     {
         const std::lock_guard<std::mutex> l (cxMx);
         cxOwned.erase (std::remove_if (cxOwned.begin(), cxOwned.end(), [] (const std::unique_ptr<CxChain>& c) { return c->done.load(); }), cxOwned.end());
+        bakeOwned.erase (std::remove_if (bakeOwned.begin(), bakeOwned.end(), [] (const std::unique_ptr<BakeData>& b) { return b->done.load(); }), bakeOwned.end());
     }
 
     // wet: the track's FX SEND (0…1), board: which SEND board it feeds (−1: none in the app)
@@ -1373,6 +1409,7 @@ private:
         latMs.store (latencySamples * 1000.0 / rate);
         maxBlock = juce::jmax (blockSize, 64);
         for (auto& t : tracks) { t.out.setSize (2, maxBlock * 2); t.snd.setSize (2, maxBlock * 2); t.hzNow = -1; }
+        for (auto& t : tracks) { if (t.bake) t.bake->done.store (true); if (t.bakeOut) t.bakeOut->done.store (true); t.bake = t.bakeOut = nullptr; }
         for (auto& t : tracks) { if (t.cx) t.cx->done.store (true); for (int k = 0; k < t.nFading; ++k) t.fading[k]->done.store (true); t.cx = nullptr; t.nFading = 0; t.nPend = 0; t.stripInit = false; t.dryNow = 1; }
         fx.prepare (rate, maxBlock * 2);
         sampleNow = 0; clkBase = -1;
@@ -1444,6 +1481,26 @@ private:
         }
         cxFifo.finishedRead (n1 + n2);
 
+        bakeFifo.prepareToRead (bakeFifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k)
+        {
+            const auto& e = bakeRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
+            auto& t = tracks[e.track];
+            if (t.bake != nullptr)   // whatever was there leaves: a playing take fades out, an unfinished recording is dropped
+            {
+                if (t.bake->state == 3) { if (t.bakeOut) t.bakeOut->done.store (true); t.bakeOut = t.bake; t.bakeOut->fading = true; t.bakeOut->gT = 0; }
+                else t.bake->done.store (true);
+                t.bake = nullptr;
+            }
+            if (e.data != nullptr)
+            {
+                juce::int64 b0 = toSample (e.whenMs);
+                while (b0 < sampleNow) b0 += e.data->L;
+                e.data->b0 = b0; t.bake = e.data;
+            }
+        }
+        bakeFifo.finishedRead (n1 + n2);
+
         // which tracks have work
         int busyList[numTracks]; int nb = 0;
         int voices = 0;
@@ -1453,7 +1510,7 @@ private:
             t.wasBusy = t.busy;
             t.busy = false;
             for (auto& v : t.voices) if (v.active) { t.busy = true; ++voices; }
-            if (t.busy || t.compHold > 0 || t.nPend > 0 || t.nFading > 0 || (t.cx != nullptr && ! t.stripSleep) || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
+            if (t.busy || (t.bake != nullptr && t.bake->state == 3) || t.bakeOut != nullptr || t.compHold > 0 || t.nPend > 0 || t.nFading > 0 || (t.cx != nullptr && ! t.stripSleep) || t.nDucks > 0 || t.duckBackAt >= 0 || t.duckNow < .999f || t.nDks > 0 || t.dkBackAt >= 0 || std::abs (t.dkGain) > .01f) busyList[nb++] = i;
         }
         nVoices.store (voices);
 
@@ -1532,6 +1589,7 @@ private:
     {
         if (r.track < 0 || r.track >= numTracks || r.buf == nullptr) return;
         auto& t = tracks[r.track];
+        if (t.bake != nullptr && t.bake->state == 3) return;   // the recorded take already holds this note
         // choke: the previous note of this track fades out quickly when this one starts
         if (r.chokeOld)
             for (auto& v : t.voices)
@@ -1594,8 +1652,21 @@ private:
         float* L = t.out.getWritePointer (0); float* R = t.out.getWritePointer (1);
         juce::FloatVectorOperations::clear (L, n); juce::FloatVectorOperations::clear (R, n);
 
-        for (auto& v : t.voices) if (v.active) renderVoice (v, L, R, n, rate);
-        strip (t, L, R, n, rate);
+        const bool baked = t.bake != nullptr && t.bake->state == 3;
+        if (! baked)
+        {
+            for (auto& v : t.voices) if (v.active) renderVoice (v, L, R, n, rate);
+            strip (t, L, R, n, rate);
+        }
+        else
+        {
+            // strip events still arrive: keep the strip's stages current, without computing them
+            for (int k = 0; k < t.nPend; ++k) if (t.pendAt[k] < sampleNow + n) cxSwitch (t, t.pend[k], t.pendAt[k], rate);
+            { int keep = 0; for (int k = 0; k < t.nPend; ++k) if (t.pendAt[k] >= sampleNow + n) { t.pend[keep] = t.pend[k]; t.pendAt[keep] = t.pendAt[k]; ++keep; } t.nPend = keep; }
+            for (int k = 0; k < t.nFading; ++k) t.fading[k]->done.store (true);
+            t.nFading = 0;
+        }
+        bakeRun (t, L, R, n, rate);
         { bool any = false; for (auto& v : t.voices) if (v.active) { any = true; break; } if (any && t.eqT.cmp) t.compHold = (juce::int64) (.05 * rate); else t.compHold = juce::jmax<juce::int64> (0, t.compHold - n); }
 
         // strip: volume (smoothed like setTargetAtTime 15 ms) → role low-cut → kick duck
@@ -1690,6 +1761,39 @@ private:
         { int keep = 0; for (int k = 0; k < t.nFading; ++k) { auto* c = t.fading[k]; if (c->fadeAt >= 0 && sampleNow + n > c->fadeAt && c->g < 1.0e-5f) c->done.store (true); else { t.fading[keep] = c; t.fadingOld[keep] = t.fadingOld[k]; ++keep; } } t.nFading = keep; }
         // a strip with no notes and nothing left ringing for a second stops computing (the browser unplugs it after its tail)
         if (! voices && pk < 1.0e-6f) { t.quiet += n; if (t.quiet > (juce::int64) rate) t.stripSleep = true; } else t.quiet = 0;
+    }
+
+    // record the live loop twice from its start, then play the takes in turn (sample-exact at the loop boundaries)
+    void bakeRun (Track& t, float* L, float* R, int n, double rate)
+    {
+        if (auto* b = t.bake)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const juce::int64 s = sampleNow + i;
+                if (b->state == 0) { if (s == b->b0) { b->state = 1; b->pos = 0; } else continue; }
+                if (b->state == 1 || b->state == 2)
+                {
+                    const int tk = b->state - 1;
+                    b->buf[tk][0][(size_t) b->pos] = L[i]; b->buf[tk][1][(size_t) b->pos] = R[i];
+                    if (++b->pos >= b->L) { b->pos = 0; if (b->state == 1) b->state = 2; else { b->state = 3; b->take = 0; } }
+                    continue;
+                }
+                L[i] = b->buf[b->take][0][(size_t) b->pos]; R[i] = b->buf[b->take][1][(size_t) b->pos];
+                if (++b->pos >= b->L) { b->pos = 0; b->take ^= 1; }
+            }
+        }
+        if (auto* o = t.bakeOut)   // a take fading out over the live sound (the track was touched)
+        {
+            const float k = (float) (1.0 - std::exp (-1.0 / (.012 * rate)));
+            for (int i = 0; i < n; ++i)
+            {
+                o->g += (o->gT - o->g) * k;
+                L[i] += o->buf[o->take][0][(size_t) o->pos] * o->g; R[i] += o->buf[o->take][1][(size_t) o->pos] * o->g;
+                if (++o->pos >= o->L) { o->pos = 0; o->take ^= 1; }
+            }
+            if (o->g < 1.0e-4f) { o->done.store (true); t.bakeOut = nullptr; }
+        }
     }
 
     void cxSwitch (Track& t, const CxEvent& e, juce::int64 s, double rate)
@@ -1940,6 +2044,9 @@ private:
     std::vector<Recipe> ring = std::vector<Recipe> (4096);
     juce::AbstractFifo dkFifo { 256 };
     std::vector<DkHit> dkRing = std::vector<DkHit> (256);
+    juce::AbstractFifo bakeFifo { 128 };
+    std::vector<BakeEvent> bakeRing = std::vector<BakeEvent> (128);
+    std::vector<std::unique_ptr<BakeData>> bakeOwned;
     juce::AbstractFifo cxFifo { 128 };
     std::vector<CxEvent> cxRing = std::vector<CxEvent> (128);
     std::mutex cxMx; std::vector<std::unique_ptr<CxChain>> cxOwned;
