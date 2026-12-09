@@ -27,6 +27,7 @@ int main (int argc, char** argv)
             for (auto& v : *st) { facet::StripSet ss; ss.lo = (float) (double) v["lo"]; ss.hi = (float) (double) v["hi"]; ss.ring = (float) (double) v["ring"]; ss.rhz = (float) (double) v["rhz"]; eng.setStrip ((int) v["i"], ss, (bool) v["on"]); }
         if (auto* cx = js["cx"].getArray())
             for (auto& v : *cx) eng.pushCx ((int) v["i"], (double) v["w"], v);
+        if (js.hasProperty ("sh")) { std::vector<float> v; for (auto& x : *js["sh"]["v"].getArray()) v.push_back ((float) (double) x); facet::NativeEngine::setSh ((int) js["sh"]["n"], (int) js["sh"]["st"], v); }
         if (auto* bk = js["bakes"].getArray())
             for (auto& v : *bk) eng.setBake ((int) v["i"], true, (double) v["w"], (double) v["len"]);
         if (js.hasProperty ("fx")) eng.setFx (js["fx"], [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
@@ -53,6 +54,7 @@ int main (int argc, char** argv)
             r.vtone = (float) F (28); r.shelfDb = (float) F (29); r.chokeOld = F (30) != 0; r.chokeTau = (float) F (31); r.cap = (int) F (32);
             if (a->size() >= 41) { if (bufs.count ((int) F (33))) { r.clk = bufs[(int) F (33)].get(); r.clkRate = F (34); r.clkGain = (float) F (35); }
                                    r.kfmHz = (float) F (36); r.kfmI = (float) F (37); r.kfmTau = juce::jmax (.001f, (float) F (38)); r.dcv = (float) F (39); r.dcvT = F (40); }
+            if (a->size() >= 61) for (int k = 0; k < 4; ++k) { auto& L = r.lfo[k]; const int o = 41 + k * 5; L.d = (float) F (o); L.w = (int) F (o + 1); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4); }
             if (r.buf) eng.push (r);
         }
         juce::AudioBuffer<float> out; const double rate = 48000;
