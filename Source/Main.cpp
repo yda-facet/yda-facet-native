@@ -13,6 +13,7 @@
 // 0.7.0  the track strip in the app: LOW / HIGH, RING and CHAOS (METAL, NATURE, AMBIENT, with WILD re-rolls and ring-outs)
 // 0.8.0  the insert compressor in the app (the browser's dynamics compressor kernel, 6 ms look-ahead, knee 6 dB)
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
+// 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -414,7 +415,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.9.0',engine:6,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.10.0',engine:7,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -506,6 +507,7 @@ static const char* userScript = R"JS(
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…]}  the SEND FX board(s) — see FxHost in NativeEngine.h
 //   facetNatBake {i, on, w, len}   bake a track's loop from the loop starting at w (len seconds) / back to live
+//   facetNatSh {n, st, v:[…]}   the screen's S&H steps for the LFO (one value per st samples of an n-sample second)
 //   facetNatStrip {i, on, lo, hi, ring, rhz}   a track's strip;  facetNatCx {i, w, q, chp, tail, st:[…]}  a CHAOS (re)build at time w
 //   facetNatEq {i, b, out, dk, cmp}   a track's insert EQ, frequency ducker and compressor [threshold, ratio, attack s, release s, make-up];  facetNatDk {d:[[track, whenMs, gainDb, release]]}
 //   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
@@ -597,6 +599,12 @@ public:
                     if (auto c = bufs.find ((int) F (33)); c != bufs.end()) { r.clk = c->second.get(); r.clkRate = F (34); r.clkGain = (float) F (35); }
                     r.kfmHz = (float) F (36); r.kfmI = (float) F (37); r.kfmTau = juce::jmax (.001f, (float) F (38)); r.dcv = (float) F (39); r.dcvT = F (40);
                 }
+                if (a->size() >= 61)   // LFO: PITCH, CUTOFF, AMP, PAN — each [depth, wave, kind, Hz, start phase]
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        auto& L = r.lfo[k]; const int o = 41 + k * 5;
+                        L.d = (float) F (o); L.w = juce::jlimit (0, 4, (int) F (o + 1)); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4);
+                    }
                 engine->push (r);
             }
     }
@@ -654,6 +662,13 @@ public:
         if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
         facet::StripSet ss; ss.lo = (float) (double) v["lo"]; ss.hi = (float) (double) v["hi"]; ss.ring = (float) (double) v["ring"]; ss.rhz = (float) (double) v["rhz"];
         engine->setStrip ((int) v["i"], ss, (bool) v["on"]);
+    }
+
+    void onSh (const juce::var& v)
+    {
+        std::vector<float> vals;
+        if (auto* a = v["v"].getArray()) for (auto& x : *a) vals.push_back ((float) (double) x);
+        facet::NativeEngine::setSh ((int) v["n"], (int) v["st"], vals);
     }
 
     void onBake (const juce::var& v)
@@ -737,6 +752,7 @@ public:
                      .withEventListener ("facetNatStrip",  [this] (juce::var v) { nat.onStrip (v); })
                      .withEventListener ("facetNatCx",     [this] (juce::var v) { nat.onCx (v); })
                      .withEventListener ("facetNatBake",   [this] (juce::var v) { nat.onBake (v); })
+                     .withEventListener ("facetNatSh",     [this] (juce::var v) { nat.onSh (v); })
                      .withEventListener ("facetTest", [] (juce::var v)
                      {
                          supportDir().getChildFile ("boot.txt").appendText ("test " + juce::JSON::toString (v, true) + "\n");
