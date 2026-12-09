@@ -9,7 +9,7 @@
 //   sample playback (linear interpolation, like the browser), level, pan (browser StereoPanner maths), amp envelope
 //   (attack ramp → decay to sustain → release, the browser's setTargetAtTime curves), DRIVE / FOLD / CRUSH shapers,
 //   one LP / HP / BP filter with its envelope and RESO level compensation, the soft "velocity tone" low-pass,
-//   the ORGANIC high shelf, choke (mono / same drum), per-track voice cap.
+//   the ORGANIC high shelf, choke (mono / same drum), per-track voice cap, and the four LFOs (PITCH / CUTOFF / AMP / PAN).
 // Per track: volume (smoothed), the role low-cut, kick → bass ducking.  Master: ×0.8, the glue saturation, the soft clipper.
 //
 // Times arrive as "the browser clock time (performance.now, ms) when this must be heard"; the app keeps the offset between
@@ -66,6 +66,63 @@ struct Recipe
     const SampleBuf* clk = nullptr; double clkRate = 1; float clkGain = 0;
     float kfmHz = 0, kfmI = 0, kfmTau = .02f;   // detune (cents) = I(t)·sin(2π f t); I falls away after 2 ms; the browser updates it every 128 samples
     float dcv = 0; double dcvT = 0;              // level follows the DECAY curve over dcvT seconds, then 0
+    // LFO (0 PITCH · 1 CUTOFF · 2 AMP · 3 PAN). Value at t seconds after the note = wave(ph + f·t), one of
+    //   kind 0: the browser's OscillatorNode (band-limited sine / triangle / square / saw tables, peak-normalised)
+    //   kind 1: the screen's 1-second LFO buffer (exact shapes; PHASE and FREE use it).  w 4 = S&H (the screen's random steps)
+    struct Lfo { float d = 0; int w = 0, kind = 0; double f = 0, ph = 0; } lfo[4];
+    bool anyLfo() const { return lfo[0].d > 0 || lfo[1].d > 0 || lfo[2].d > 0 || lfo[3].d > 0; }
+};
+
+//==============================================================================
+// LFO shapes. The browser's OscillatorNode reads a 4096-point table built from the Fourier series (1…2047 partials) and
+// normalised to a peak of 1, so a square sits at about ±0.92 with the small Gibbs ripple — built the same way here.
+struct LfoTables
+{
+    static constexpr int N = 4096;
+    float t[4][N + 1] {};
+    float sh[64] {}; std::atomic<int> shCount { 0 }; int shN = 44100, shSt = 2756;   // S&H steps as the screen drew them
+    LfoTables()
+    {
+        std::vector<double> S ((size_t) N);
+        for (int k = 0; k < N; ++k) S[(size_t) k] = std::sin (juce::MathConstants<double>::twoPi * k / N);
+        for (int w = 0; w < 4; ++w)
+        {
+            std::vector<double> x ((size_t) N, 0.0);
+            for (int n = 1; n < N / 2; ++n)
+            {
+                double b = 0;
+                if (w == 0) b = n == 1 ? 1.0 : 0.0;
+                else if (w == 1) b = (n & 1) ? 8.0 / (juce::MathConstants<double>::pi * juce::MathConstants<double>::pi * n * n) * ((((n - 1) >> 1) & 1) ? -1.0 : 1.0) : 0.0;
+                else if (w == 2) b = (n & 1) ? 4.0 / (juce::MathConstants<double>::pi * n) : 0.0;
+                else b = 2.0 / (juce::MathConstants<double>::pi * n) * ((n & 1) ? 1.0 : -1.0);
+                if (b == 0) continue;
+                for (int k = 0; k < N; ++k) x[(size_t) k] += b * S[(size_t) (((long long) n * k) % N)];
+                if (w == 0) break;
+            }
+            double mx = 0; for (auto v : x) mx = std::max (mx, std::abs (v));
+            for (int k = 0; k < N; ++k) t[w][k] = (float) (x[(size_t) k] / (mx > 0 ? mx : 1));
+            t[w][N] = t[w][0];
+        }
+    }
+    float value (const Recipe::Lfo& L, double sec) const
+    {
+        double x = L.ph + L.f * sec; x -= std::floor (x);
+        if (L.w == 4)
+        {
+            const int n = shCount.load (std::memory_order_acquire); if (n <= 0) return 0.f;
+            const int k = juce::jlimit (0, n - 1, (int) ((int) (x * shN) / juce::jmax (1, shSt)));
+            return sh[k];
+        }
+        if (L.kind == 0) { const double p = x * N; const int i = (int) p; const float fr = (float) (p - i); return t[L.w][i] + (t[L.w][i + 1] - t[L.w][i]) * fr; }
+        switch (L.w)
+        {
+            case 1: return (float) (x < .25 ? 4 * x : x < .75 ? 2 - 4 * x : 4 * x - 4);
+            case 2: return x < .5 ? 1.f : -1.f;
+            case 3: return (float) (x < .5 ? 2 * x : 2 * x - 2);
+            default: return (float) std::sin (juce::MathConstants<double>::twoPi * x);
+        }
+    }
+    static LfoTables& get() { static LfoTables T; return T; }
 };
 
 struct Duck { int track; double whenMs; float depth; };
@@ -79,6 +136,10 @@ struct Biquad
 
     void set (int type, double f, double q, double sr, double shelfDb = 0)
     {
+        if ((type == 1 || type == 2) && f >= sr * 0.5)   // at or above Nyquist the browser's LP passes everything and its HP nothing (an LFO can push it there)
+        {
+            b0 = type == 1 ? 1 : 0; b1 = b2 = a1 = a2 = 0; return;
+        }
         f = juce::jlimit (10.0, sr * 0.5 - 1.0, f);
         const double w0 = juce::MathConstants<double>::twoPi * f / sr, cw = std::cos (w0), sw = std::sin (w0);
         double B0, B1, B2, A0, A1, A2;
@@ -847,6 +908,7 @@ struct Voice
     int lat = 0;                  // the browser's 2x-oversampled shaper is heard 128 samples later; matched so timing is the same
     Biquad filt, vt, shelf;
     double fcur = 0, fCoef = 0, clkPos = 0, fmMul = 1;
+    float pan0 = 0;                 // the note's own pan (the PAN LFO moves around it)
     float gl = 1, gr = 1, xl = 0, xr = 0;   // StereoPanner gains (gl/gr) and cross terms for stereo sources
     bool stereo = false;
 };
@@ -1209,6 +1271,7 @@ public:
     {
         const int hw = (int) std::thread::hardware_concurrency();
         nWorkers = juce::jlimit (0, 3, hw - 1);
+        LfoTables::get();   // the LFO tables are built here, not on the audio thread
         for (int w = 0; w < nWorkers; ++w)
             workers.push_back (std::make_unique<Worker> (*this, w));
     }
@@ -1317,6 +1380,17 @@ public:
         if (n1 + n2 < 1) return;
         cxRing[(size_t) (n1 > 0 ? s1 : s2)] = { t, whenMs, raw, (bool) v["q"], (float) (double) v["tail"] };
         cxFifo.finishedWrite (1);
+    }
+
+    // the screen's S&H steps (its random buffer: one value per `st` samples of an n-sample, 1-second buffer)
+    static void setSh (int n, int st, const std::vector<float>& vals)
+    {
+        auto& T = LfoTables::get();
+        T.shCount.store (0, std::memory_order_release);
+        const int c = juce::jmin (64, (int) vals.size());
+        for (int k = 0; k < c; ++k) T.sh[k] = vals[(size_t) k];
+        T.shN = juce::jmax (1, n); T.shSt = juce::jmax (1, st);
+        T.shCount.store (c, std::memory_order_release);
     }
 
     // the screen saw this track left alone: record two takes of its loop (loopSec) from the loop that starts at whenMs, then play them.
@@ -1613,20 +1687,7 @@ private:
         v.pos = juce::jlimit (0.0, len * .98, r.startSec * b.sampleRate);
         v.srcEnd = r.endSec >= 0 ? juce::jmin (len, r.endSec * b.sampleRate) : len;
         v.stereo = b.data.getNumChannels() > 1;
-        // StereoPanner (Web Audio spec)
-        const double p = juce::jlimit (-1.0, 1.0, (double) r.pan);
-        if (! v.stereo)
-        {
-            const double x = (p + 1) / 2 * juce::MathConstants<double>::halfPi;
-            v.gl = (float) std::cos (x); v.gr = (float) std::sin (x); v.xl = v.xr = 0;
-        }
-        else
-        {
-            const double x = (p <= 0 ? p + 1 : p) * juce::MathConstants<double>::halfPi;
-            const float gL = (float) std::cos (x), gR = (float) std::sin (x);
-            if (p <= 0) { v.gl = 1; v.xl = gL; v.gr = gR; v.xr = 0; }    // L = inL + inR·gL, R = inR·gR
-            else        { v.gl = gL; v.xl = 0; v.gr = 1; v.xr = gR; }    // L = inL·gL, R = inR + inL·gR
-        }
+        v.pan0 = r.pan; panGains (v, r.pan);
         if (r.ftype)
         {
             v.fcur = r.fStart > 0 ? r.fStart : r.fc;
@@ -1894,8 +1955,30 @@ private:
         return x;
     }
 
+    static bool r_lfo (const Voice& v, int k) { return v.rc.lfo[k].d > 0; }
+
+    // StereoPanner (Web Audio spec); the pan is clamped to −1…1 like the browser's
+    static void panGains (Voice& v, double pan)
+    {
+        const double p = juce::jlimit (-1.0, 1.0, pan);
+        if (! v.stereo)
+        {
+            const double x = (p + 1) / 2 * juce::MathConstants<double>::halfPi;
+            v.gl = (float) std::cos (x); v.gr = (float) std::sin (x); v.xl = v.xr = 0;
+        }
+        else
+        {
+            const double x = (p <= 0 ? p + 1 : p) * juce::MathConstants<double>::halfPi;
+            const float gL = (float) std::cos (x), gR = (float) std::sin (x);
+            if (p <= 0) { v.gl = 1; v.xl = gL; v.gr = gR; v.xr = 0; }    // L = inL + inR·gL, R = inR·gR
+            else        { v.gl = gL; v.xl = 0; v.gr = 1; v.xr = gR; }    // L = inL·gL, R = inR + inL·gR
+        }
+    }
+
     void renderVoice (Voice& v, float* L, float* R, int n, double rate)
     {
+        const auto& LT = LfoTables::get();
+        const bool lfP = r_lfo (v, 0), lfC = r_lfo (v, 1), lfA = r_lfo (v, 2), lfN = r_lfo (v, 3);
         const auto& r = v.rc;
         const auto& b = *r.buf;
         const float* s0 = b.data.getReadPointer (0);
@@ -1920,11 +2003,17 @@ private:
             const int i2 = juce::jmin (ip + 1, last);
             float l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
             float rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
-            if (r.kfmI > 0 && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid; a note starting mid-block keeps the old value
+            if ((r.kfmI > 0 || lfP) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
             {
                 const double t = (double) (age == 0 ? 0 : age) / rate;
-                const double I = t >= .8 ? 0.0 : t < .002 ? r.kfmI : r.kfmI * std::exp (-(t - .002) / r.kfmTau);
-                v.fmMul = std::exp2 (I * std::sin (juce::MathConstants<double>::twoPi * r.kfmHz * t) / 1200.0);
+                double cents = 0;
+                if (r.kfmI > 0)
+                {
+                    const double I = t >= .8 ? 0.0 : t < .002 ? r.kfmI : r.kfmI * std::exp (-(t - .002) / r.kfmTau);
+                    cents += I * std::sin (juce::MathConstants<double>::twoPi * r.kfmHz * t);
+                }
+                if (lfP) cents += r.lfo[0].d * 1200.0 * LT.value (r.lfo[0], t);
+                v.fmMul = std::exp2 (cents / 1200.0);
             }
             v.pos += step * v.fmMul;
             // CLICK (mono, joins before the envelope like in the browser)
@@ -1952,13 +2041,18 @@ private:
 
             // shapers → filter → velocity tone → organic shelf
             if (r.drvK || r.foldK || r.crushBits) { l = shape (r, l); rr = shape (r, rr); }
+            const double tPost = (double) (age + v.lat) / rate;   // what follows the shapers runs on the screen's clock (the shaper delay is on the sound only)
             if (r.ftype)
             {
+                bool re = false;
                 if (r.fStart > 0 && age + v.lat >= (juce::int64) (.002 * rate) && (age & 7) == 0)
                 {
                     v.fcur += (r.fc - v.fcur) * (1.0 - std::pow (1.0 - v.fCoef, 8.0));
-                    v.filt.set (r.ftype, v.fcur, r.fq, rate);
+                    re = true;
                 }
+                if (lfC && (age & 1) == 0)   // CUTOFF LFO: ±depth × 3600 cents on the filter (the browser recomputes every sample; every 2nd is within 0.1 dB)
+                    v.filt.set (r.ftype, v.fcur * std::exp2 (r.lfo[1].d * 3.0 * LT.value (r.lfo[1], tPost)), r.fq, rate);
+                else if (re && ! lfC) v.filt.set (r.ftype, v.fcur, r.fq, rate);
                 l = v.filt.run (0, l) * r.fComp; rr = v.filt.run (1, rr) * r.fComp;
             }
             if (r.vtone > 0) { l = v.vt.run (0, l); rr = v.vt.run (1, rr); }
@@ -1973,6 +2067,8 @@ private:
                 else if (r.dcv > 0) g *= (float) std::pow (1.0 - x, 1.0 + r.dcv * 4.0);
                 else { const double a2 = std::abs (r.dcv); g *= (float) ((1.0 + a2 * 2.5 * std::pow (x, .8)) * (1.0 - std::pow (x, 8.0))); }
             }
+            if (lfA) g *= 1.f - r.lfo[2].d * .5f + r.lfo[2].d * .5f * LT.value (r.lfo[2], tPost);
+            if (lfN) panGains (v, v.pan0 + r.lfo[3].d * LT.value (r.lfo[3], tPost));
             if (v.killAt >= 0 && s >= v.killAt) { v.killGain += (0.f - v.killGain) * v.killCoef; g *= v.killGain; }
             l *= g; rr *= g;
             if (! v.stereo) { L[i] += l * v.gl; R[i] += l * v.gr; }
