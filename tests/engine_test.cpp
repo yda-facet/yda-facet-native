@@ -27,6 +27,8 @@ int main (int argc, char** argv)
             for (auto& v : *st) { facet::StripSet ss; ss.lo = (float) (double) v["lo"]; ss.hi = (float) (double) v["hi"]; ss.ring = (float) (double) v["ring"]; ss.rhz = (float) (double) v["rhz"]; eng.setStrip ((int) v["i"], ss, (bool) v["on"]); }
         if (auto* cx = js["cx"].getArray())
             for (auto& v : *cx) eng.pushCx ((int) v["i"], (double) v["w"], v);
+        if (auto* bk = js["bakes"].getArray())
+            for (auto& v : *bk) eng.setBake ((int) v["i"], true, (double) v["w"], (double) v["len"]);
         if (js.hasProperty ("fx")) eng.setFx (js["fx"], [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (auto* eqs = js["eq"].getArray())
             for (auto& q : *eqs)
