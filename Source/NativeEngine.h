@@ -69,41 +69,73 @@ struct Recipe
     // LFO (0 PITCH · 1 CUTOFF · 2 AMP · 3 PAN). Value at t seconds after the note = wave(ph + f·t), one of
     //   kind 0: the browser's OscillatorNode (band-limited sine / triangle / square / saw tables, peak-normalised)
     //   kind 1: the screen's 1-second LFO buffer (exact shapes; PHASE and FREE use it).  w 4 = S&H (the screen's random steps)
-    struct Lfo { float d = 0; int w = 0, kind = 0; double f = 0, ph = 0; } lfo[4];
+    struct Lfo { float d = 0; int w = 0, kind = 0; double f = 0, ph = 0; int r1 = 0, r2 = 0; float fac = 0; } lfo[4];   // r1 / r2 / fac: which band-limited tables (set when the note starts)
     bool anyLfo() const { return lfo[0].d > 0 || lfo[1].d > 0 || lfo[2].d > 0 || lfo[3].d > 0; }
 };
 
 //==============================================================================
-// LFO shapes. The browser's OscillatorNode reads a 4096-point table built from the Fourier series (1…2047 partials) and
-// normalised to a peak of 1, so a square sits at about ±0.92 with the small Gibbs ripple — built the same way here.
-struct LfoTables
+// The browser's OscillatorNode (sine / triangle / square / sawtooth): 36 band-limited 4096-point tables, one per 400 cents
+// (table r keeps the partials n ≤ 2048·2^(−r/3)), all scaled so the full table peaks at 1 (a square sits at about ±0.92 with
+// the small Gibbs ripple). A frequency reads two neighbouring tables and blends them, as the browser does. Measured against
+// the browser at 3…265 Hz: within 1e−4 (rms).
+struct ChromeOsc
 {
-    static constexpr int N = 4096;
-    float t[4][N + 1] {};
-    float sh[64] {}; std::atomic<int> shCount { 0 }; int shN = 44100, shSt = 2756;   // S&H steps as the screen drew them
-    LfoTables()
+    static constexpr int N = 4096, NR = 36;
+    std::vector<float> t;   // [wave 0…3][range][N + 1]
+    ChromeOsc()
     {
+        t.assign ((size_t) 4 * NR * (N + 1), 0.f);
         std::vector<double> S ((size_t) N);
         for (int k = 0; k < N; ++k) S[(size_t) k] = std::sin (juce::MathConstants<double>::twoPi * k / N);
+        const double pi = juce::MathConstants<double>::pi;
         for (int w = 0; w < 4; ++w)
         {
-            std::vector<double> x ((size_t) N, 0.0);
-            for (int n = 1; n < N / 2; ++n)
+            std::vector<double> acc ((size_t) N, 0.0); std::vector<std::vector<double>> T ((size_t) NR);
+            int done = 0;
+            for (int r = NR - 1; r >= 0; --r)
             {
-                double b = 0;
-                if (w == 0) b = n == 1 ? 1.0 : 0.0;
-                else if (w == 1) b = (n & 1) ? 8.0 / (juce::MathConstants<double>::pi * juce::MathConstants<double>::pi * n * n) * ((((n - 1) >> 1) & 1) ? -1.0 : 1.0) : 0.0;
-                else if (w == 2) b = (n & 1) ? 4.0 / (juce::MathConstants<double>::pi * n) : 0.0;
-                else b = 2.0 / (juce::MathConstants<double>::pi * n) * ((n & 1) ? 1.0 : -1.0);
-                if (b == 0) continue;
-                for (int k = 0; k < N; ++k) x[(size_t) k] += b * S[(size_t) (((long long) n * k) % N)];
-                if (w == 0) break;
+                const int np = juce::jmin (N / 2 - 1, (int) (std::pow (2.0, -r / 3.0) * (N / 2)));
+                for (int n = done + 1; n <= np; ++n)
+                {
+                    double b = 0;
+                    if (w == 0) b = n == 1 ? 1.0 : 0.0;
+                    else if (w == 1) b = (n & 1) ? 8.0 / (pi * pi * n * n) * ((((n - 1) >> 1) & 1) ? -1.0 : 1.0) : 0.0;
+                    else if (w == 2) b = (n & 1) ? 4.0 / (pi * n) : 0.0;
+                    else b = 2.0 / (pi * n) * ((n & 1) ? 1.0 : -1.0);
+                    if (b != 0) for (int k = 0; k < N; ++k) acc[(size_t) k] += b * S[(size_t) (((long long) n * k) % N)];
+                }
+                done = juce::jmax (done, np);
+                T[(size_t) r] = acc;
             }
-            double mx = 0; for (auto v : x) mx = std::max (mx, std::abs (v));
-            for (int k = 0; k < N; ++k) t[w][k] = (float) (x[(size_t) k] / (mx > 0 ? mx : 1));
-            t[w][N] = t[w][0];
+            double mx = 0; for (auto v : T[0]) mx = std::max (mx, std::abs (v));
+            const double sc = mx > 0 ? 1.0 / mx : 1.0;
+            for (int r = 0; r < NR; ++r) { float* d = tab (w, r); for (int k = 0; k < N; ++k) d[k] = (float) (T[(size_t) r][(size_t) k] * sc); d[N] = d[0]; }
         }
     }
+    float* tab (int w, int r) { return t.data() + ((size_t) w * NR + (size_t) r) * (N + 1); }
+    const float* tab (int w, int r) const { return t.data() + ((size_t) w * NR + (size_t) r) * (N + 1); }
+    static void prep (double f, double sr, int& r1, int& r2, float& fac)
+    {
+        const double low = sr / N, ratio = f > 0 ? f / low : .5;
+        double pr = 1 + std::log2 (ratio) * 3.0;   // 1200 cents per octave / 400 cents per table
+        pr = juce::jlimit (0.0, (double) (NR - 1), pr);
+        r1 = (int) pr; r2 = juce::jmin (r1 + 1, NR - 1); fac = (float) (pr - r1);
+    }
+    float value (int w, int r1, int r2, float fac, double x) const   // x: phase in cycles, 0…1
+    {
+        const double p = x * N; const int i = juce::jlimit (0, N - 1, (int) p); const float fr = (float) (p - i);
+        const float* a = tab (w, r1); const float* b = tab (w, r2);
+        const float va = a[i] + (a[i + 1] - a[i]) * fr, vb = b[i] + (b[i + 1] - b[i]) * fr;
+        return va + (vb - va) * fac;
+    }
+    static ChromeOsc& get() { static ChromeOsc O; return O; }
+};
+
+// LFO shapes: kind 0 = the browser's oscillator (above), kind 1 = the screen's 1-second LFO buffer, w 4 = S&H.
+struct LfoTables
+{
+    float sh[64] {}; std::atomic<int> shCount { 0 }; int shN = 44100, shSt = 2756;   // S&H steps as the screen drew them
+    LfoTables() { ChromeOsc::get(); }
     float value (const Recipe::Lfo& L, double sec) const
     {
         double x = L.ph + L.f * sec; x -= std::floor (x);
@@ -113,7 +145,7 @@ struct LfoTables
             const int k = juce::jlimit (0, n - 1, (int) ((int) (x * shN) / juce::jmax (1, shSt)));
             return sh[k];
         }
-        if (L.kind == 0) { const double p = x * N; const int i = (int) p; const float fr = (float) (p - i); return t[L.w][i] + (t[L.w][i + 1] - t[L.w][i]) * fr; }
+        if (L.kind == 0) return ChromeOsc::get().value (L.w, L.r1, L.r2, L.fac, x);
         switch (L.w)
         {
             case 1: return (float) (x < .25 ? 4 * x : x < .75 ? 2 - 4 * x : 4 * x - 4);
@@ -926,7 +958,7 @@ struct InsertEq
 };
 
 //==============================================================================
-// TRACK STRIP CHAOS (stage 2, step 4) — the screen's CHAOS worklet, line for line (METAL / NATURE / AMBIENT; the screen measured
+// TRACK STRIP CHAOS (stage 2, step 4; SHRED and WARP since 0.11.0) — the screen's CHAOS worklet, line for line (METAL / NATURE / AMBIENT; the screen measured
 // it sample-identical to its node version, which is what plays there). The screen draws the random values (WILD included) and
 // sends each stage's numbers, so the app builds the very same stage. Each stage ends in the soft limiter; the last one can delay
 // the right channel (CHAOS width).
@@ -940,9 +972,9 @@ struct CxDL
 };
 struct CxFQ
 {
-    float b[2][128] {}; int i = 0;
+    float b[2][128] {}; int i = 0, n = 128;   // n = 127 where the loop's value re-enters one sample later anyway (WARP)
     inline float fx (int ch, float v) { const float o = b[ch][i]; b[ch][i] = v; return o; }
-    inline void fa() { if (++i >= 128) i = 0; }
+    inline void fa() { if (++i >= n) i = 0; }
 };
 struct CxBQ   // the worklet's own biquad: lp / hp (Q in dB), bp (Q plain), pk
 {
@@ -961,9 +993,53 @@ struct CxBQ   // the worklet's own biquad: lp / hp (Q in dB), bp (Q plain), pk
     inline float run (int ch, double x) { double* zz = z[ch]; const double y = b0 * x + b1 * zz[0] + b2 * zz[1] - a1 * zz[2] - a2 * zz[3]; zz[1] = zz[0]; zz[0] = x; zz[3] = zz[2]; zz[2] = y; return (float) y; }
 };
 
+// The browser's WaveShaper with oversample '2x' (Chromium's UpSampler / DownSampler: a 128-tap Blackman-windowed sinc for the
+// in-between samples, a 256-tap half-band filter on the way down; 128 samples of delay in all). Measured against the browser
+// with the SHRED curve at high drive: within 2e−5.
+struct Os2xShaper
+{
+    float xb[256] {}; int xw = 0;        // input history (doubled so a window is contiguous)
+    float ub[1024] {}; int uw = 0;       // shaped 2× samples (doubled)
+    struct K
+    {
+        float up[128] {}, dn[128] {};
+        K()
+        {
+            const double a = .16, a0 = .5 * (1 - a), a1 = .5, a2 = .5 * a, pi = juce::MathConstants<double>::pi;
+            for (int i = 0; i < 128; ++i)
+            {
+                const double sx = pi * (i - 64 + .5), sinc = sx == 0 ? 1.0 : std::sin (sx) / sx, x = (i + .5) / 128;
+                up[i] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
+            }
+            for (int i = 1; i < 256; i += 2)
+            {
+                const double sx = .5 * pi * (i - 128); double sinc = sx == 0 ? 1.0 : std::sin (sx) / sx; sinc *= .5; const double x = i / 256.0;
+                dn[(i - 1) / 2] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
+            }
+        }
+    };
+    static const K& k() { static K kk; return kk; }
+    template <typename Curve> float run (float x, Curve&& curve)
+    {
+        const auto& K0 = k();
+        xb[xw] = x; xb[xw + 128] = x;
+        const float* xs = xb + xw + 128;                 // xs[−j] = x[n − j]
+        const float ev = xs[-64];
+        float od = 0; for (int j = 0; j < 128; ++j) od += K0.up[j] * xs[-j];
+        xw = (xw + 1) & 127;
+        // u[2n] and u[2n+1], shaped
+        ub[uw] = curve (ev); ub[uw + 512] = ub[uw]; const int e = uw; uw = (uw + 1) & 511;
+        ub[uw] = curve (od); ub[uw + 512] = ub[uw]; uw = (uw + 1) & 511;
+        const float* us = ub + e + 512;                  // us[−m] = u[2n − m]
+        float y = .5f * us[-128];
+        for (int j = 0; j < 128; ++j) y += K0.dn[j] * us[-(2 * j + 1)];
+        return y;
+    }
+};
+
 struct CxStage
 {
-    enum { metal = 0, nature = 1, ambient = 2 };
+    enum { metal = 0, nature = 1, ambient = 2, shred = 3, warp = 4 };
     int m = ambient; double A = 0, fb = 0, ph = 0;
     // METAL
     struct Comb { CxDL D; double d = 1; CxBQ lp; CxFQ F; };
@@ -974,12 +1050,26 @@ struct CxStage
     // AMBIENT
     struct Line { CxDL D; double d = 1, r = 0, ph = 0, pan = 0; CxBQ f; CxFQ F; };
     std::vector<Line> lines; CxBQ lp;
+    // SHRED: drive ×(1+28A) → the SHRED curve (2× oversampled) → square gate → a short delay swept by a saw → peaking boost
+    double lr = 0, sr2 = 0, ph2 = 0; int gr1 = 0, gr2 = 0, sr1_ = 0, sr2_ = 0; float gfac = 0, sfac = 0; Os2xShaper os[2]; CxBQ pk;
+    // WARP: a delay wobbled by S&H steps and a triangle → band-pass with a short negative feedback loop
+    float sh[64] {}; int shC = 16, shN = 48000, shSt = 3000; double shInc = 0;
+    double shr = 0, tr = 0, sp = 0, tp = 0, r2d = 1; int tr1 = 0, tr2 = 0; float tfac = 0; CxDL R; float fv[2] {}; CxBQ bp;
+    inline float shAt (int i) const { i %= shN; return sh[juce::jmin (shC - 1, i / shSt)]; }
+    static float shredCurve (float x)   // SHRC: 2048 points of round(clamp(sin 7u·.6 + tanh 9u·.7)·10)/10
+    {
+        struct T { float c[2048]; T() { for (int i = 0; i < 2048; ++i) { const double u = i / 1023.5 - 1, f = std::sin (u * 7) * .6 + std::tanh (u * 9) * .7; c[i] = (float) (std::round (juce::jlimit (-1.0, 1.0, f) * 10) / 10); } } };
+        static const T t; const float v = (x + 1.f) / 2.f * 2047.f;
+        if (v <= 0) return t.c[0];
+        if (v >= 2047) return t.c[2047];
+        const int i = (int) v; return t.c[i] + (t.c[i + 1] - t.c[i]) * (v - (float) i);
+    }
 };
 
 struct CxChain
 {
     std::vector<CxStage> st;
-    int chp = 0; CxDL cpb;
+    double chp = 0; CxDL cpb;   // CHAOS width: the right channel later by chp samples (fractional, like the browser's DelayNode)
     float ig = 0, g = 1, gT = 1, gTau = .2f; juce::int64 fadeAt = -1; bool fast = false;
     std::atomic<bool> done { false };
 
@@ -1040,6 +1130,42 @@ struct CxChain
                 s.D.adv(); s.F.fa();
                 dL = (float) (L * (1 - A * .7)); dR = (float) (R * (1 - A * .7));
             }
+            else if (s.m == CxStage::shred)
+            {
+                const auto& O = ChromeOsc::get();
+                const double g = .5 + .5 * juce::jmin (1.0, A * 1.3) * O.value (2, s.gr1, s.gr2, s.gfac, s.ph);
+                s.ph += s.lr / sr; if (s.ph >= 1) s.ph -= 1;
+                const double sw = O.value (3, s.sr1_, s.sr2_, s.sfac, s.ph2); s.ph2 += s.sr2 / sr; if (s.ph2 >= 1) s.ph2 -= 1;
+                const double dd = juce::jlimit (0.0, .05, .006 + sw * .004 * A) * sr;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float x = (float) ((ch ? R : L) * (1 + A * 28));
+                    const float y = (float) (s.os[ch].run (x, CxStage::shredCurve) * g);
+                    s.D.wr (ch, y);
+                    const float pk = (float) (s.pk.run (ch, s.D.rd (ch, dd)) * .32 * A);
+                    if (ch) wR = pk; else wL = pk;
+                }
+                s.D.adv();
+                dL = (float) (L * (1 - A)); dR = (float) (R * (1 - A));
+            }
+            else if (s.m == CxStage::warp)
+            {
+                // the screen's S&H buffer played back like the browser's buffer source (float rate, linear interpolation, looped)
+                const int i0 = (int) s.sp; const float fr = (float) (s.sp - i0);
+                const double shv = s.shAt (i0) + (s.shAt (i0 + 1) - s.shAt (i0)) * fr;
+                s.sp += s.shInc; if (s.sp >= s.shN) s.sp -= s.shN;
+                const double tr = ChromeOsc::get().value (1, s.tr1, s.tr2, s.tfac, s.tp); s.tp += s.tr / sr; if (s.tp >= 1) s.tp -= 1;
+                const double dd = juce::jlimit (0.0, .2, .04 + shv * .025 * A + tr * .007 * A) * sr;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float x = ch ? R : L; s.D.wr (ch, x);
+                    const float o = s.D.rd (ch, dd), b = s.bp.run (ch, o + s.fv[ch]);
+                    s.R.wr (ch, b); s.fv[ch] = s.F.fx (ch, (float) (s.R.rd (ch, s.r2d) * -s.fb));
+                    const float w = (float) (b * 2.6 * A); if (ch) wR = w; else wL = w;
+                }
+                s.D.adv(); s.R.adv(); s.F.fa();
+                dL = (float) (L * (1 - A)); dR = (float) (R * (1 - A));
+            }
             else
             {
                 const float lL = s.lp.run (0, L), lR = s.lp.run (1, R); float mL = 0, mR = 0;
@@ -1065,8 +1191,8 @@ struct CxChain
     {
         auto c = std::make_unique<CxChain>();
         const double chp = (double) v["chp"];
-        c->chp = chp > 0 ? juce::jmax (1, (int) std::lround (chp * .016 * sr)) : 0;
-        if (c->chp) c->cpb.init (.05, sr);
+        c->chp = chp > 0 ? chp * .016 * sr : 0;
+        if (c->chp > 0) c->cpb.init (.05, sr);
         if (auto* a = v["st"].getArray())
             for (auto& sv : *a)
             {
@@ -1082,6 +1208,23 @@ struct CxChain
                     s.m = CxStage::nature;
                     if (auto* bs = sv["bands"].getArray()) for (auto& k : *bs) { CxStage::Band b; b.f = k[0]; b.Q = k[1]; b.dep = k[2]; b.r = k[3]; b.sine = (bool) k[4]; b.q.set (2, b.f, b.Q, sr); s.bands.push_back (b); }
                     s.D.init (2.2, sr); s.dd = juce::jmax (1.0, (double) sv["dly"] * sr); s.hp.set (1, 650, -3.5, sr);
+                }
+                else if (m == "SHRED")
+                {
+                    s.m = CxStage::shred; s.lr = (double) (float) (double) sv["lr"]; s.sr2 = (double) (float) (double) sv["sr2"];
+                    ChromeOsc::prep (s.lr, sr, s.gr1, s.gr2, s.gfac); ChromeOsc::prep (s.sr2, sr, s.sr1_, s.sr2_, s.sfac);
+                    s.D.init (.05, sr); s.pk.set (3, juce::jlimit (20.0, 20000.0, (double) sv["pkf"]), 4, sr, 9 * s.A);
+                }
+                else if (m == "WARP")
+                {
+                    s.m = CxStage::warp; s.shr = (double) (float) (double) sv["shr"]; s.tr = (double) (float) (double) sv["tr"];
+                    auto& LT = LfoTables::get(); const int nc = LT.shCount.load (std::memory_order_acquire);
+                    if (nc > 0) { s.shC = nc; s.shN = LT.shN; s.shSt = LT.shSt; for (int k = 0; k < nc; ++k) s.sh[k] = LT.sh[k]; }   // the screen's whole S&H buffer
+                    else if (auto* a = sv["sh"].getArray()) { s.shC = juce::jmin (16, a->size()); s.shN = 48000; s.shSt = 3000; for (int k = 0; k < s.shC; ++k) s.sh[k] = (float) (double) (*a)[k]; }
+                    s.shInc = s.shr * s.shN / sr; s.F.n = 127;
+                    ChromeOsc::prep (s.tr, sr, s.tr1, s.tr2, s.tfac);
+                    s.D.init (.2, sr); s.R.init (.5, sr); s.r2d = juce::jmax (1.0, (double) sv["r2"] * sr);
+                    s.bp.set (2, juce::jlimit (20.0, 20000.0, (double) sv["bpf"]), 1.3, sr);
                 }
                 else if (m == "AMBIENT")
                 {
@@ -1688,6 +1831,7 @@ private:
         v.srcEnd = r.endSec >= 0 ? juce::jmin (len, r.endSec * b.sampleRate) : len;
         v.stereo = b.data.getNumChannels() > 1;
         v.pan0 = r.pan; panGains (v, r.pan);
+        for (auto& L : v.rc.lfo) if (L.d > 0 && L.kind == 0) ChromeOsc::prep (L.f, rate, L.r1, L.r2, L.fac);
         if (r.ftype)
         {
             v.fcur = r.fStart > 0 ? r.fStart : r.fc;
