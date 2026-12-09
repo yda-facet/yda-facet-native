@@ -12,6 +12,7 @@
 // 0.6.0  the SEND FX board in the app (DELAY, REVERB with the screen's own room, FILTER), so tracks with FX SEND can play here too
 // 0.7.0  the track strip in the app: LOW / HIGH, RING and CHAOS (METAL, NATURE, AMBIENT, with WILD re-rolls and ring-outs)
 // 0.8.0  the insert compressor in the app (the browser's dynamics compressor kernel, 6 ms look-ahead, knee 6 dB)
+// 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -413,7 +414,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.8.0',engine:5,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.9.0',engine:6,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -504,6 +505,7 @@ static const char* userScript = R"JS(
 //   facetNatDuck {d:[[track, whenMs, depth]]}
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…]}  the SEND FX board(s) — see FxHost in NativeEngine.h
+//   facetNatBake {i, on, w, len}   bake a track's loop from the loop starting at w (len seconds) / back to live
 //   facetNatStrip {i, on, lo, hi, ring, rhz}   a track's strip;  facetNatCx {i, w, q, chp, tail, st:[…]}  a CHAOS (re)build at time w
 //   facetNatEq {i, b, out, dk, cmp}   a track's insert EQ, frequency ducker and compressor [threshold, ratio, attack s, release s, make-up];  facetNatDk {d:[[track, whenMs, gainDb, release]]}
 //   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
@@ -654,6 +656,12 @@ public:
         engine->setStrip ((int) v["i"], ss, (bool) v["on"]);
     }
 
+    void onBake (const juce::var& v)
+    {
+        if (engine == nullptr) return;
+        engine->setBake ((int) v["i"], (bool) v["on"], (double) v["w"], (double) v["len"]);
+    }
+
     void onCx (const juce::var& v)
     {
         if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
@@ -728,6 +736,7 @@ public:
                      .withEventListener ("facetNatFx",     [this] (juce::var v) { nat.onFx (v); })
                      .withEventListener ("facetNatStrip",  [this] (juce::var v) { nat.onStrip (v); })
                      .withEventListener ("facetNatCx",     [this] (juce::var v) { nat.onCx (v); })
+                     .withEventListener ("facetNatBake",   [this] (juce::var v) { nat.onBake (v); })
                      .withEventListener ("facetTest", [] (juce::var v)
                      {
                          supportDir().getChildFile ("boot.txt").appendText ("test " + juce::JSON::toString (v, true) + "\n");
