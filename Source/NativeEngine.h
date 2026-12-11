@@ -50,6 +50,9 @@ struct Recipe
     // amp envelope
     float a = 0, d = .5f, s = 1, r = .08f; double gate = 0; bool useEnv = false;
     double stopSec = -1;          // seconds after start when the voice is stopped (−1: when the sample ends)
+    // CHOP / LOOP (engine 10): the sample loops between loopStart and loopEnd (seconds; loopEnd ≤ 0: no loop), like the browser's
+    // buffer source with loop = true; fadeAt = seconds after start where the level falls to 0 (time constant 2 ms) — a slice's end
+    double loopStart = 0, loopEnd = -1, fadeAt = -1;
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
     int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k
@@ -1049,6 +1052,7 @@ struct Voice
     juce::int64 startSample = 0;  // absolute engine sample where it begins
     double pos = 0;               // read position in source samples
     double srcEnd = 0;
+    double lE = 0, lD = 0;        // loop: end frame and length in source frames (lE = 0: not looping)
     juce::int64 age = 0;          // samples since start
     float env = 1;
     float killGain = 1, killCoef = 0; juce::int64 killAt = -1;
@@ -1898,8 +1902,16 @@ private:
         v.startSample = at + v.lat;
         const auto& b = *r.buf;
         const double len = b.data.getNumSamples();
-        v.pos = juce::jlimit (0.0, len * .98, r.startSec * b.sampleRate);
+        v.pos = juce::jlimit (0.0, len * .98, (double) std::llround (r.startSec * b.sampleRate));   // the browser rounds the start offset to a whole frame
         v.srcEnd = r.endSec >= 0 ? juce::jmin (len, r.endSec * b.sampleRate) : len;
+        if (r.loopEnd > 0)
+        {
+            // the browser: a valid loopStart < loopEnd loops that part (its end no later than the buffer's), else the whole buffer;
+            // a start past the loop's end goes to the loop's start
+            double e = len, d = len;
+            if (r.loopStart >= 0 && r.loopStart < r.loopEnd) { e = juce::jmin (r.loopEnd * b.sampleRate, len); d = e - r.loopStart * b.sampleRate; }
+            if (d > 0) { v.lE = e; v.lD = d; if (v.pos >= v.lE) v.pos = juce::jmin (juce::jmax (0.0, r.loopStart) * b.sampleRate, len - 1); }
+        }
         v.stereo = b.data.getNumChannels() > 1;
         v.pan0 = r.pan; panGains (v, r.pan);
         for (auto& L : v.rc.lfo) if (L.d > 0 && L.kind == 0) ChromeOsc::prep (L.f, rate, L.r1, L.r2, L.fac);
@@ -2205,17 +2217,20 @@ private:
         const float rCoef = (float) (1.0 - std::exp (-1.0 / (juce::jmax (.005f, r.r / 3) * rate)));
         const juce::int64 relAt = r.gate > 0 ? (juce::int64) (juce::jmax (r.gate, (double) r.a + .005) * rate) : -1;
         const juce::int64 stopAt = r.stopSec >= 0 ? (juce::int64) (r.stopSec * rate) : -1;
+        const juce::int64 fadeS = r.fadeAt >= 0 ? (juce::int64) std::ceil (r.fadeAt * rate) : -1;
+        const float fdCoef = (float) (1.0 - std::exp (-1.0 / (.002 * rate)));
 
         for (int i = 0; i < n; ++i)
         {
             const juce::int64 s = sampleNow + i;
             if (s < v.startSample) continue;
             const juce::int64 age = s - v.startSample;
-            if (v.pos >= v.srcEnd - 1 || (stopAt >= 0 && age >= stopAt) || (v.killAt >= 0 && v.killGain < 1.0e-4f)) { v.active = false; return; }
+            if ((v.lE <= 0 && v.pos >= v.srcEnd - 1) || (stopAt >= 0 && age >= stopAt) || (v.killAt >= 0 && v.killGain < 1.0e-4f)) { v.active = false; return; }
 
             // read (linear interpolation)
             const int ip = (int) v.pos; const float fr = (float) (v.pos - ip);
-            const int i2 = juce::jmin (ip + 1, last);
+            int i2 = ip + 1;
+            if (i2 > last) i2 = v.lE > 0 ? juce::jlimit (0, last, (int) (v.pos + 1 - v.lD)) : last;
             float l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
             float rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
             if ((r.kfmI > 0 || lfP) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
@@ -2231,6 +2246,7 @@ private:
                 v.fmMul = std::exp2 (cents / 1200.0);
             }
             v.pos += step * v.fmMul;
+            if (v.lE > 0 && v.pos >= v.lE) v.pos -= v.lD;   // wrap, keeping the fraction
             // CLICK (mono, joins before the envelope like in the browser)
             if (r.clk != nullptr)
             {
@@ -2246,7 +2262,8 @@ private:
             }
 
             // amp envelope (browser automation shapes)
-            if (r.useEnv)
+            if (fadeS >= 0 && age >= fadeS) v.env += (0.f - v.env) * fdCoef;   // a slice's end (it overrides the envelope, like the later automation event)
+            else if (r.useEnv)
             {
                 if (relAt >= 0 && age >= relAt) v.env += (0.f - v.env) * rCoef;
                 else if (r.a > 0 && age < aS) v.env = (float) (age / aS);
