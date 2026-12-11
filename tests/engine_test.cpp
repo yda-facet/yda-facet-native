@@ -56,7 +56,8 @@ int main (int argc, char** argv)
                                    r.kfmHz = (float) F (36); r.kfmI = (float) F (37); r.kfmTau = juce::jmax (.001f, (float) F (38)); r.dcv = (float) F (39); r.dcvT = F (40); }
             if (a->size() >= 61) for (int k = 0; k < 4; ++k) { auto& L = r.lfo[k]; const int o = 41 + k * 5; L.d = (float) F (o); L.w = (int) F (o + 1); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4); }
             if (a->size() >= 64) { r.loopStart = F (61); r.loopEnd = F (62); r.fadeAt = F (63); }
-            if (r.buf) eng.push (r);
+            if (a->size() >= 72) { r.nOsc = juce::jlimit (0, 8, (int) F (64)); r.oscW = juce::jlimit (0, 6, (int) F (65)); r.oscG = (float) F (66); r.oscHz = F (67); r.drHz = F (68); r.drC = (float) F (69); r.subG = (float) F (70); r.sampleStop = F (71); for (int k = 0; k < r.nOsc && 73 + 2 * k < (int) a->size(); ++k) { r.oDet[k] = (float) F (72 + 2 * k); r.oPh[k] = (float) F (73 + 2 * k); } }
+            if (r.buf || r.nOsc > 0 || r.subG > 0) eng.push (r);
         }
         juce::AudioBuffer<float> out; const double rate = 48000;
         eng.renderOffline (rate, 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out);
