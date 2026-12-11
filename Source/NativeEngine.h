@@ -53,6 +53,12 @@ struct Recipe
     // CHOP / LOOP (engine 10): the sample loops between loopStart and loopEnd (seconds; loopEnd ≤ 0: no loop), like the browser's
     // buffer source with loop = true; fadeAt = seconds after start where the level falls to 0 (time constant 2 ms) — a slice's end
     double loopStart = 0, loopEnd = -1, fadeAt = -1;
+    // SYNTH (engine 11): up to 8 oscillators (the browser's OscillatorNode: sine / triangle / square / saw, or the screen's free-running
+    // 95-partial triangle / square / saw that starts at a 16th of its cycle), a sub sine an octave down, and the slow analog drift.
+    // oscW 0 sine, 1 tri, 2 sqr, 3 saw, 4–6 the screen's tri / sqr / saw. Frequency = oscHz · 2^((detune + drift + FM + LFO) / 1200).
+    int nOsc = 0, oscW = 0; float oscG = 0, subG = 0, drC = 0; double oscHz = 0, drHz = 0;
+    float oDet[8] {}; float oPh[8] {};
+    double sampleStop = -1;       // with oscillators: when the sample alone stops (seconds after start; −1: its end)
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
     int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k
@@ -84,20 +90,21 @@ struct Recipe
 struct ChromeOsc
 {
     static constexpr int N = 4096, NR = 36;
-    std::vector<float> t;   // [wave 0…3][range][N + 1]
+    std::vector<float> t;   // [wave 0…6][range][N + 1]; 4–6 = the screen's free-running tri / sqr / saw (its PeriodicWave of 95 partials)
     ChromeOsc()
     {
-        t.assign ((size_t) 4 * NR * (N + 1), 0.f);
+        t.assign ((size_t) 7 * NR * (N + 1), 0.f);
         std::vector<double> S ((size_t) N);
         for (int k = 0; k < N; ++k) S[(size_t) k] = std::sin (juce::MathConstants<double>::twoPi * k / N);
         const double pi = juce::MathConstants<double>::pi;
-        for (int w = 0; w < 4; ++w)
+        for (int w7 = 0; w7 < 7; ++w7)
         {
+            const int w = w7 < 4 ? w7 : w7 - 3, cap = w7 < 4 ? N : 95;
             std::vector<double> acc ((size_t) N, 0.0); std::vector<std::vector<double>> T ((size_t) NR);
             int done = 0;
             for (int r = NR - 1; r >= 0; --r)
             {
-                const int np = juce::jmin (N / 2 - 1, (int) (std::pow (2.0, -r / 3.0) * (N / 2)));
+                const int np = juce::jmin (cap, juce::jmin (N / 2 - 1, (int) (std::pow (2.0, -r / 3.0) * (N / 2))));
                 for (int n = done + 1; n <= np; ++n)
                 {
                     double b = 0;
@@ -112,7 +119,7 @@ struct ChromeOsc
             }
             double mx = 0; for (auto v : T[0]) mx = std::max (mx, std::abs (v));
             const double sc = mx > 0 ? 1.0 / mx : 1.0;
-            for (int r = 0; r < NR; ++r) { float* d = tab (w, r); for (int k = 0; k < N; ++k) d[k] = (float) (T[(size_t) r][(size_t) k] * sc); d[N] = d[0]; }
+            for (int r = 0; r < NR; ++r) { float* d = tab (w7, r); for (int k = 0; k < N; ++k) d[k] = (float) (T[(size_t) r][(size_t) k] * sc); d[N] = d[0]; }
         }
     }
     float* tab (int w, int r) { return t.data() + ((size_t) w * NR + (size_t) r) * (N + 1); }
@@ -1053,6 +1060,7 @@ struct Voice
     double pos = 0;               // read position in source samples
     double srcEnd = 0;
     double lE = 0, lD = 0;        // loop: end frame and length in source frames (lE = 0: not looping)
+    double oPhase[8] {}, subPhase = 0, drPhase = 0; bool sDone = false; int dr1 = 0, dr2 = 0; float drFac = 0;   // oscillators (cycles) and whether the sample has stopped
     juce::int64 age = 0;          // samples since start
     float env = 1;
     float killGain = 1, killCoef = 0; juce::int64 killAt = -1;
@@ -1879,7 +1887,7 @@ private:
 
     void startVoice (const Recipe& r, juce::int64 at, double rate)
     {
-        if (r.track < 0 || r.track >= numTracks || r.buf == nullptr) return;
+        if (r.track < 0 || r.track >= numTracks || (r.buf == nullptr && r.nOsc <= 0 && r.subG <= 0)) return;
         auto& t = tracks[r.track];
         if (t.bake != nullptr && t.bake->state == 3) return;   // the recorded take already holds this note
         // choke: the previous note of this track fades out quickly when this one starts
@@ -1900,19 +1908,25 @@ private:
         v.active = true; v.rc = r;
         v.lat = (r.drvK > 0 || r.foldK > 0) ? 128 : 0;
         v.startSample = at + v.lat;
-        const auto& b = *r.buf;
-        const double len = b.data.getNumSamples();
-        v.pos = juce::jlimit (0.0, len * .98, (double) std::llround (r.startSec * b.sampleRate));   // the browser rounds the start offset to a whole frame
-        v.srcEnd = r.endSec >= 0 ? juce::jmin (len, r.endSec * b.sampleRate) : len;
-        if (r.loopEnd > 0)
+        for (int k = 0; k < juce::jmin (8, r.nOsc); ++k) v.oPhase[k] = r.oPh[k];
+        if (r.drC != 0) ChromeOsc::prep (r.drHz, rate, v.dr1, v.dr2, v.drFac);
+        if (r.buf == nullptr) { v.sDone = true; v.stereo = false; }
+        else
         {
-            // the browser: a valid loopStart < loopEnd loops that part (its end no later than the buffer's), else the whole buffer;
-            // a start past the loop's end goes to the loop's start
-            double e = len, d = len;
-            if (r.loopStart >= 0 && r.loopStart < r.loopEnd) { e = juce::jmin (r.loopEnd * b.sampleRate, len); d = e - r.loopStart * b.sampleRate; }
-            if (d > 0) { v.lE = e; v.lD = d; if (v.pos >= v.lE) v.pos = juce::jmin (juce::jmax (0.0, r.loopStart) * b.sampleRate, len - 1); }
+            const auto& b = *r.buf;
+            const double len = b.data.getNumSamples();
+            v.pos = juce::jlimit (0.0, len * .98, (double) std::llround (r.startSec * b.sampleRate));   // the browser rounds the start offset to a whole frame
+            v.srcEnd = r.endSec >= 0 ? juce::jmin (len, r.endSec * b.sampleRate) : len;
+            if (r.loopEnd > 0)
+            {
+                // the browser: a valid loopStart < loopEnd loops that part (its end no later than the buffer's), else the whole buffer;
+                // a start past the loop's end goes to the loop's start
+                double e = len, d = len;
+                if (r.loopStart >= 0 && r.loopStart < r.loopEnd) { e = juce::jmin (r.loopEnd * b.sampleRate, len); d = e - r.loopStart * b.sampleRate; }
+                if (d > 0) { v.lE = e; v.lD = d; if (v.pos >= v.lE) v.pos = juce::jmin (juce::jmax (0.0, r.loopStart) * b.sampleRate, len - 1); }
+            }
+            v.stereo = b.data.getNumChannels() > 1;
         }
-        v.stereo = b.data.getNumChannels() > 1;
         v.pan0 = r.pan; panGains (v, r.pan);
         for (auto& L : v.rc.lfo) if (L.d > 0 && L.kind == 0) ChromeOsc::prep (L.f, rate, L.r1, L.r2, L.fac);
         if (r.ftype)
@@ -2207,11 +2221,13 @@ private:
         const auto& LT = LfoTables::get();
         const bool lfP = r_lfo (v, 0), lfC = r_lfo (v, 1), lfA = r_lfo (v, 2), lfN = r_lfo (v, 3);
         const auto& r = v.rc;
-        const auto& b = *r.buf;
-        const float* s0 = b.data.getReadPointer (0);
-        const float* s1 = b.data.getReadPointer (v.stereo ? 1 : 0);
-        const double step = r.rate * b.sampleRate / rate;
-        const int last = b.data.getNumSamples() - 1;
+        const bool hasB = r.buf != nullptr, hasO = r.nOsc > 0 || r.subG > 0;
+        const float* s0 = hasB ? r.buf->data.getReadPointer (0) : nullptr;
+        const float* s1 = hasB ? r.buf->data.getReadPointer (v.stereo ? 1 : 0) : nullptr;
+        const double step = hasB ? r.rate * r.buf->sampleRate / rate : 0.0;
+        const int last = hasB ? r.buf->data.getNumSamples() - 1 : 0;
+        const juce::int64 sStopAt = r.sampleStop >= 0 ? (juce::int64) (r.sampleStop * rate) : -1;
+        const auto& CO = ChromeOsc::get();
         const double aS = r.a * rate;
         const float dCoef = (float) (1.0 - std::exp (-1.0 / (juce::jmax (.005f, r.d / 3) * rate)));
         const float rCoef = (float) (1.0 - std::exp (-1.0 / (juce::jmax (.005f, r.r / 3) * rate)));
@@ -2225,14 +2241,22 @@ private:
             const juce::int64 s = sampleNow + i;
             if (s < v.startSample) continue;
             const juce::int64 age = s - v.startSample;
-            if ((v.lE <= 0 && v.pos >= v.srcEnd - 1) || (stopAt >= 0 && age >= stopAt) || (v.killAt >= 0 && v.killGain < 1.0e-4f)) { v.active = false; return; }
+            if ((stopAt >= 0 && age >= stopAt) || (v.killAt >= 0 && v.killGain < 1.0e-4f)) { v.active = false; return; }
+            if (! v.sDone && ((v.lE <= 0 && v.pos >= v.srcEnd - 1) || (sStopAt >= 0 && age >= sStopAt)))
+            {
+                if (! hasO) { v.active = false; return; }
+                v.sDone = true;   // the oscillators go on: the sample is silent from here
+            }
 
+            float l = 0, rr = 0;
+            if (! v.sDone)
+            {
             // read (linear interpolation)
             const int ip = (int) v.pos; const float fr = (float) (v.pos - ip);
             int i2 = ip + 1;
             if (i2 > last) i2 = v.lE > 0 ? juce::jlimit (0, last, (int) (v.pos + 1 - v.lD)) : last;
-            float l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
-            float rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
+            l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
+            rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
             if ((r.kfmI > 0 || lfP) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
             {
                 const double t = (double) (age == 0 ? 0 : age) / rate;
@@ -2247,6 +2271,45 @@ private:
             }
             v.pos += step * v.fmMul;
             if (v.lE > 0 && v.pos >= v.lE) v.pos -= v.lD;   // wrap, keeping the fraction
+            }
+            // SYNTH: the oscillators' detune is a-rate in the browser — FM thump, PITCH LFO and drift are followed every sample
+            if (hasO)
+            {
+                const double t = (double) age / rate;
+                double c = 0;
+                if (r.kfmI > 0)
+                {
+                    const double I = t >= .8 ? 0.0 : t < .002 ? r.kfmI : r.kfmI * std::exp (-(t - .002) / r.kfmTau);
+                    c += I * std::sin (juce::MathConstants<double>::twoPi * r.kfmHz * t);
+                }
+                if (lfP) c += r.lfo[0].d * 1200.0 * LT.value (r.lfo[0], t);
+                float o = 0;
+                if (r.nOsc > 0)
+                {
+                    double dr = 0;
+                    if (r.drC != 0)
+                    {
+                        dr = r.drC * CO.value (0, v.dr1, v.dr2, v.drFac, v.drPhase);
+                        v.drPhase += r.drHz / rate; v.drPhase -= std::floor (v.drPhase);
+                    }
+                    for (int k = 0; k < juce::jmin (8, r.nOsc); ++k)
+                    {
+                        const double f = r.oscHz * std::exp2 ((r.oDet[k] + dr + c) / 1200.0);
+                        int r1, r2; float fac; ChromeOsc::prep (f, rate, r1, r2, fac);
+                        o += CO.value (r.oscW, r1, r2, fac, v.oPhase[k]);
+                        v.oPhase[k] += f / rate; v.oPhase[k] -= std::floor (v.oPhase[k]);
+                    }
+                    o *= r.oscG;
+                }
+                if (r.subG > 0)
+                {
+                    const double f = r.oscHz * .5 * std::exp2 (c / 1200.0);
+                    int r1, r2; float fac; ChromeOsc::prep (f, rate, r1, r2, fac);
+                    o += r.subG * CO.value (0, r1, r2, fac, v.subPhase);
+                    v.subPhase += f / rate; v.subPhase -= std::floor (v.subPhase);
+                }
+                l += o; rr += o;
+            }
             // CLICK (mono, joins before the envelope like in the browser)
             if (r.clk != nullptr)
             {
