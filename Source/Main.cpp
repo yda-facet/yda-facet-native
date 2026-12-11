@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.13.0 CHOP, reverse and LOOP notes in the app (engine 10)
 // 0.12.0 SEND FX DRIVE, CRUSH and SPRING in the app; the SEND return's safety curve is now the browser's real 2x oversampled one
 
 #include <JuceHeader.h>
@@ -417,7 +418,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.12.0',engine:9,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.13.0',engine:10,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -577,7 +578,7 @@ public:
 
     // [track, whenMs, buf, startSec, endSec, rate, gain, pan, slv, a, d, s, r, gate, useEnv, stopSec,
     //  drvK, drvGain, foldK, foldGain, crushBits, crushGain, ftype, fq, fc, fStart, fTau, fComp, vtone, shelfDb, chokeOld, chokeTau, cap,
-    //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT]
+    //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT, 4 × LFO [d, w, kind, Hz, phase], loopStart, loopEnd, fadeAt]
     void onVoices (const juce::var& v)
     {
         if (engine == nullptr || ! engine->isRunning()) return;
@@ -607,6 +608,7 @@ public:
                         auto& L = r.lfo[k]; const int o = 41 + k * 5;
                         L.d = (float) F (o); L.w = juce::jlimit (0, 4, (int) F (o + 1)); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4);
                     }
+                if (a->size() >= 64) { r.loopStart = F (61); r.loopEnd = F (62); r.fadeAt = F (63); }   // CHOP / LOOP: loop start, loop end, slice-end fade
                 engine->push (r);
             }
     }
