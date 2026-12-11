@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.12.0 SEND FX DRIVE, CRUSH and SPRING in the app; the SEND return's safety curve is now the browser's real 2x oversampled one
 
 #include <JuceHeader.h>
 #include "NativeEngine.h"
@@ -416,7 +417,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.11.0',engine:8,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.12.0',engine:9,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
