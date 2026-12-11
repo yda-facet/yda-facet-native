@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.14.0 SYNTH in the app: sine / triangle / square / saw oscillators (unison, drift) and SUB (engine 11)
 // 0.13.0 CHOP, reverse and LOOP notes in the app (engine 10)
 // 0.12.0 SEND FX DRIVE, CRUSH and SPRING in the app; the SEND return's safety curve is now the browser's real 2x oversampled one
 
@@ -418,7 +419,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.13.0',engine:10,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.14.0',engine:11,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -578,7 +579,8 @@ public:
 
     // [track, whenMs, buf, startSec, endSec, rate, gain, pan, slv, a, d, s, r, gate, useEnv, stopSec,
     //  drvK, drvGain, foldK, foldGain, crushBits, crushGain, ftype, fq, fc, fStart, fTau, fComp, vtone, shelfDb, chokeOld, chokeTau, cap,
-    //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT, 4 × LFO [d, w, kind, Hz, phase], loopStart, loopEnd, fadeAt]
+    //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT, 4 × LFO [d, w, kind, Hz, phase], loopStart, loopEnd, fadeAt,
+    //  nOsc, oscW, oscG, oscHz, drHz, drC, subG, sampleStop, nOsc × [detune, phase]]
     void onVoices (const juce::var& v)
     {
         if (engine == nullptr || ! engine->isRunning()) return;
@@ -589,9 +591,10 @@ public:
                 if (a == nullptr || a->size() < 33) continue;
                 auto F = [a] (int k) { return (double) (*a)[k]; };
                 auto it = bufs.find ((int) F (2));
-                if (it == bufs.end()) continue;
+                const bool synth = a->size() >= 72 && (F (64) > 0 || F (70) > 0);   // SYNTH: oscillators / sub may play without a sample
+                if (it == bufs.end() && ! (synth && (int) F (2) == 0)) continue;
                 facet::Recipe r;
-                r.track = (int) F (0); r.whenMs = F (1); r.buf = it->second.get();
+                r.track = (int) F (0); r.whenMs = F (1); r.buf = it != bufs.end() ? it->second.get() : nullptr;
                 r.startSec = F (3); r.endSec = F (4); r.rate = F (5); r.gain = (float) F (6); r.pan = (float) F (7); r.slv = (float) F (8);
                 r.a = (float) F (9); r.d = (float) F (10); r.s = (float) F (11); r.r = (float) F (12); r.gate = F (13); r.useEnv = F (14) != 0; r.stopSec = F (15);
                 r.drvK = (int) F (16); r.drvGain = (float) F (17); r.foldK = (int) F (18); r.foldGain = (float) F (19); r.crushBits = (int) F (20); r.crushGain = (float) F (21);
@@ -609,6 +612,8 @@ public:
                         L.d = (float) F (o); L.w = juce::jlimit (0, 4, (int) F (o + 1)); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4);
                     }
                 if (a->size() >= 64) { r.loopStart = F (61); r.loopEnd = F (62); r.fadeAt = F (63); }   // CHOP / LOOP: loop start, loop end, slice-end fade
+                if (a->size() >= 72)   // SYNTH: oscillators, wave, level, Hz, drift Hz / cents, sub, the sample's own stop, then [detune, start phase] per oscillator
+                    { r.nOsc = juce::jlimit (0, 8, (int) F (64)); r.oscW = juce::jlimit (0, 6, (int) F (65)); r.oscG = (float) F (66); r.oscHz = F (67); r.drHz = F (68); r.drC = (float) F (69); r.subG = (float) F (70); r.sampleStop = F (71); for (int k = 0; k < r.nOsc && 73 + 2 * k < (int) a->size(); ++k) { r.oDet[k] = (float) F (72 + 2 * k); r.oPh[k] = (float) F (73 + 2 * k); } }
                 engine->push (r);
             }
     }
