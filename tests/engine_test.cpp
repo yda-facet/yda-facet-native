@@ -55,6 +55,7 @@ int main (int argc, char** argv)
             if (a->size() >= 41) { if (bufs.count ((int) F (33))) { r.clk = bufs[(int) F (33)].get(); r.clkRate = F (34); r.clkGain = (float) F (35); }
                                    r.kfmHz = (float) F (36); r.kfmI = (float) F (37); r.kfmTau = juce::jmax (.001f, (float) F (38)); r.dcv = (float) F (39); r.dcvT = F (40); }
             if (a->size() >= 61) for (int k = 0; k < 4; ++k) { auto& L = r.lfo[k]; const int o = 41 + k * 5; L.d = (float) F (o); L.w = (int) F (o + 1); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4); }
+            if (a->size() >= 64) { r.loopStart = F (61); r.loopEnd = F (62); r.fadeAt = F (63); }
             if (r.buf) eng.push (r);
         }
         juce::AudioBuffer<float> out; const double rate = 48000;
