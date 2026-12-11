@@ -418,12 +418,58 @@ private:
     std::vector<float>& accBuf (int k, int M) { if ((int) acc[k].size() < M) acc[k].resize ((size_t) M2); return acc[k]; }
 };
 
+// The browser's WaveShaper with oversample '2x' (Chromium's UpSampler / DownSampler: a 128-tap Blackman-windowed sinc for the
+// in-between samples, a 256-tap half-band filter on the way down; 128 samples of delay in all). Measured against the browser
+// with the SHRED curve at high drive: within 2e−5.
+struct Os2xShaper
+{
+    float xb[256] {}; int xw = 0;        // input history (doubled so a window is contiguous)
+    float ub[1024] {}; int uw = 0;       // shaped 2× samples (doubled)
+    struct K
+    {
+        float up[128] {}, dn[128] {};
+        K()
+        {
+            const double a = .16, a0 = .5 * (1 - a), a1 = .5, a2 = .5 * a, pi = juce::MathConstants<double>::pi;
+            for (int i = 0; i < 128; ++i)
+            {
+                const double sx = pi * (i - 64 + .5), sinc = sx == 0 ? 1.0 : std::sin (sx) / sx, x = (i + .5) / 128;
+                up[i] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
+            }
+            for (int i = 1; i < 256; i += 2)
+            {
+                const double sx = .5 * pi * (i - 128); double sinc = sx == 0 ? 1.0 : std::sin (sx) / sx; sinc *= .5; const double x = i / 256.0;
+                dn[(i - 1) / 2] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
+            }
+        }
+    };
+    static const K& k() { static K kk; return kk; }
+    template <typename Curve> float run (float x, Curve&& curve)
+    {
+        const auto& K0 = k();
+        xb[xw] = x; xb[xw + 128] = x;
+        const float* xs = xb + xw + 128;                 // xs[−j] = x[n − j]
+        const float ev = xs[-64];
+        float od = 0; for (int j = 0; j < 128; ++j) od += K0.up[j] * xs[-j];
+        xw = (xw + 1) & 127;
+        // u[2n] and u[2n+1], shaped
+        ub[uw] = curve (ev); ub[uw + 512] = ub[uw]; const int e = uw; uw = (uw + 1) & 511;
+        ub[uw] = curve (od); ub[uw + 512] = ub[uw]; uw = (uw + 1) & 511;
+        const float* us = ub + e + 512;                  // us[−m] = u[2n − m]
+        float y = .5f * us[-128];
+        for (int j = 0; j < 128; ++j) y += K0.dn[j] * us[-(2 * j + 1)];
+        return y;
+    }
+};
+
 //==============================================================================
 // One effect in one slot of one board — its own state (delay lines, room, filter) and the slot's dry / wet levels.
 struct FxProc
 {
-    enum { none = 0, delay = 1, reverb = 2, filter = 3 };
+    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6 };
     int type = none; double sr = 48000;
+    // DRIVE / CRUSH: gain → 2× oversampled curve → low-pass → level;  SPRING: high-pass 180 → soft curve → the screen's tank → low-pass
+    std::vector<float> curve; float curveKey = -1; Os2xShaper os[2]; float preG = 1, preGT = 1, outG = .6f, outGT = .6f; Biquad hp; bool shInit = false;
     // slot
     float dry = 1, wet = 0, dryT = 1, wetT = 0; bool inOn = false; juce::int64 tailEnd = -1; float wetTau = .02f;
     // DELAY
@@ -441,6 +487,8 @@ struct FxProc
         type = t; sr = rate;
         if (t == delay) { dlN = (int) std::ceil (4.0 * rate) + 4; for (auto& d : dl) d.assign ((size_t) dlN, 0.f); }
         if (t == reverb) { pdN = (int) std::ceil (.5 * rate) + 4; for (auto& d : pd) d.assign ((size_t) pdN, 0.f); }
+        if (t == drive || t == crush) curve.assign (2048, 0.f);
+        if (t == spring) curve.assign (1024, 0.f);
     }
 };
 
@@ -575,13 +623,10 @@ public:
                 const float x = (c == 0 ? cL[i] : cR[i]) * ret;
                 float* d = clipDl[c].data();
                 d[clipW] = x; d[clipW + 256] = x;
-                float z = 0;
-                if (retLive)
-                {
-                    const float* h = os2x(); const float* w = d + clipW + 256;   // w[−k] = x[n−k]
-                    for (int k = 0; k < 240; ++k) z += h[k] * w[-k];
-                }
-                float o = clip (z) + byp * (c == 0 ? yL[i] : yR[i]);
+                // v0.12.0 the browser's 2× oversampled safety curve, done the way the browser does it (up-sample → curve → down-sample):
+                // the old single filter was only right below 0.7, and a loud return (DRIVE, SPRING) goes past it
+                const float z = retLive ? retOs[c].run (x, [] (float v) { return clip (v); }) : 0.f;
+                float o = z + byp * (c == 0 ? yL[i] : yR[i]);
                 (c == 0 ? L : R)[i] += o;
             }
             clipW = (clipW + 1) & 255;
@@ -683,6 +728,8 @@ private:
             if (f->type == FxProc::delay) runDelay (*f, xL, xR, wL, wR, n);
             else if (f->type == FxProc::reverb) runReverb (*f, xL, xR, wL, wR, n, now);
             else if (f->type == FxProc::filter) runFilter (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::drive || f->type == FxProc::crush) runShaper (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::spring) runSpring (*f, xL, xR, wL, wR, n, now);
         }
         for (int i = 0; i < n; ++i)
         {
@@ -749,6 +796,55 @@ private:
         }
     }
 
+    static float curveAt (const std::vector<float>& c, float x)   // the browser's WaveShaper lookup
+    {
+        const int N = (int) c.size(); if (N < 2) return x;
+        const float v = (x + 1.f) * .5f * (float) (N - 1);
+        if (v <= 0) return c[0];
+        if (v >= (float) (N - 1)) return c[(size_t) N - 1];
+        const int k = (int) v; return c[(size_t) k] + (c[(size_t) k + 1] - c[(size_t) k]) * (v - (float) k);
+    }
+
+    // DRIVE / CRUSH (the screen's makeFx): pre gain → WaveShaper (2× oversampled) → low-pass (Q 1 dB) → level, values eased like setTargetAtTime(·, .04)
+    void runShaper (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const float k04 = cf (.04, rate);
+        if (f.curveKey < 0) { std::fill_n (yL, n, 0.f); std::fill_n (yR, n, 0.f); return; }
+        const auto& C = f.curve; auto cv = [&C] (float x) { return curveAt (C, x); };
+        for (int i = 0; i < n; ++i)
+        {
+            f.preG += (f.preGT - f.preG) * k04; f.outG += (f.outGT - f.outG) * k04;
+            const float a = f.lpF; f.lpF += (f.lpFT - f.lpF) * k04;
+            if (! f.bqInit || std::abs (f.lpF - a) > 1.0e-3f) { f.bq.set (1, f.lpF, 1.0, rate); f.bqInit = true; }
+            yL[i] = f.bq.run (0, f.os[0].run (xL[i] * f.preG, cv)) * f.outG;
+            yR[i] = f.bq.run (1, f.os[1].run (xR[i] * f.preG, cv)) * f.outG;
+        }
+    }
+
+    // SPRING (the screen's makeFx): high-pass 180 → drvCurve(.12) (no oversampling) → the screen's spring tank (convolution) → low-pass
+    void runSpring (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n, juce::int64 now)
+    {
+        const double rate = sr; const float k04 = cf (.04, rate);
+        if (! f.shInit) { f.hp.set (2, 180, 1.0, rate); f.shInit = true; for (int i = 0; i < 1024; ++i) { const double x = i / 1023.0 * 2 - 1; f.curve[(size_t) i] = (float) (std::tanh (5 * x) / std::tanh (5.0)); } }
+        float* pL = bufs[14].data(); float* pR = pL + mb;
+        for (int i = 0; i < n; ++i) { pL[i] = curveAt (f.curve, f.hp.run (0, xL[i])); pR[i] = curveAt (f.curve, f.hp.run (1, xR[i])); }
+        float* cL = bufs[15].data(); float* cR = cL + mb;
+        std::fill_n (cL, n, 0.f); std::fill_n (cR, n, 0.f);
+        if (f.oldUntil >= 0 && now > f.oldUntil) { f.cv[1 - f.cur] = nullptr; f.oldUntil = -1; }
+        for (int k = 0; k < 2; ++k)
+        {
+            float* g = gainBuf.data(); const float kk = cf (f.cTau[k], rate);
+            for (int i = 0; i < n; ++i) { f.cg[k] += (f.cgT[k] - f.cg[k]) * kk; g[i] = f.cg[k]; }
+            if (f.cv[k] != nullptr) f.cv[k]->process (pL, pR, cL, cR, n, g);
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            const float a = f.tone; f.tone += (f.toneT - f.tone) * k04;
+            if (! f.bqInit || std::abs (f.tone - a) > 1.0e-3f) { f.bq.set (1, f.tone, 1.0, rate); f.bqInit = true; }
+            yL[i] = f.bq.run (0, cL[i]); yR[i] = f.bq.run (1, cR[i]);
+        }
+    }
+
     void runFilter (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
     {
         const double rate = sr;
@@ -792,9 +888,10 @@ private:
                     f->dlST = (float) (s.p[0] * sr); f->fbT = s.p[1]; f->lpFT = s.p[2];
                     if (! f->dlInit) { f->dlS = f->dlST; f->fb = f->fbT; f->lpF = f->lpFT; f->dlInit = true; }
                 }
-                else if (f->type == FxProc::reverb)
+                else if (f->type == FxProc::reverb || f->type == FxProc::spring)
                 {
-                    f->preT = (float) (s.p[0] * sr); f->toneT = s.p[1];
+                    if (f->type == FxProc::reverb) { f->preT = (float) (s.p[0] * sr); f->toneT = s.p[1]; }
+                    else f->toneT = s.p[0];
                     if (f->cv[f->cur] == nullptr && f->cv[1 - f->cur] == nullptr) { f->pre = f->preT; f->tone = f->toneT; }
                     if (s.ir != nullptr && s.ir != f->cv[f->cur])
                     {
@@ -806,6 +903,24 @@ private:
                             f->cgT[old] = 0; f->cTau[old] = .35f; f->cur = nx; f->oldUntil = now + (juce::int64) (2.5 * sr);
                         }
                     }
+                }
+                else if (f->type == FxProc::drive || f->type == FxProc::crush)
+                {
+                    // DRIVE p = [K, low-pass Hz, level];  CRUSH p = [steps, low-pass Hz, pre gain, level]
+                    const float key = s.p[0];
+                    if (key != f->curveKey)   // the curve is rebuilt on the message thread's plan, swapped here (2048 floats, already sized)
+                    {
+                        if (f->curve.size() != 2048) f->curve.assign (2048, 0.f);
+                        for (int i = 0; i < 2048; ++i)
+                        {
+                            const double x = i / 1023.5 - 1;
+                            f->curve[(size_t) i] = f->type == FxProc::drive ? (float) (std::tanh (key * x) / std::tanh ((double) key)) : (float) (std::floor (x * key + .5) / key);
+                        }
+                        f->curveKey = key;
+                    }
+                    f->lpFT = s.p[1];
+                    if (f->type == FxProc::drive) { f->preGT = 1; f->outGT = s.p[2]; } else { f->preGT = s.p[2]; f->outGT = s.p[3]; }
+                    if (! f->bqInit) { f->lpF = f->lpFT; f->preG = f->preGT; f->outG = f->outGT; }
                 }
                 else if (f->type == FxProc::filter)
                 {
@@ -836,14 +951,14 @@ private:
                         S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
                         if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
                         if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 9) S.src[S.nSrc++] = (int) x;
-                        if (S.type >= 1 && S.type <= 3)
+                        if (S.type >= 1 && S.type <= 6)
                         {
                             const juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
                             auto& pp = procs[key];
                             if (pp.p == nullptr) { pp.p = std::make_unique<FxProc>(); pp.p->init (S.type, sr); }
                             pp.seen = now; used[key] = true; S.proc = pp.p.get();
-                            if (S.type == 2) S.ir = room (B.id, (int) sv["ir"], now);
-                            if (S.type == 2 && S.ir == nullptr) S.proc = nullptr;   // no room yet: pass
+                            if (S.type == 2 || S.type == 6) S.ir = room (B.id, (int) sv["ir"], now);
+                            if ((S.type == 2 || S.type == 6) && S.ir == nullptr) S.proc = nullptr;   // no room / tank yet: pass
                         }
                         ++B.nSlots;
                     }
@@ -915,7 +1030,7 @@ private:
     double sr = 48000; int mb = 512;
     std::vector<float> bufs[16];
     std::vector<float> gainBuf = std::vector<float> (8192, 0.f);
-    std::vector<float> clipDl[2]; int clipW = 0;
+    std::vector<float> clipDl[2]; int clipW = 0; Os2xShaper retOs[2];
     juce::int64 retQuiet = 0; bool retLive = true;
     float ret = 1, byp = 0, retPeak = 0, closeTau = .05f; juce::int64 offSince = -1; bool retClosed = false;
     std::atomic<int> trackBoard[32] {};
@@ -991,50 +1106,6 @@ struct CxBQ   // the worklet's own biquad: lp / hp (Q in dB), bp (Q plain), pk
         b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
     }
     inline float run (int ch, double x) { double* zz = z[ch]; const double y = b0 * x + b1 * zz[0] + b2 * zz[1] - a1 * zz[2] - a2 * zz[3]; zz[1] = zz[0]; zz[0] = x; zz[3] = zz[2]; zz[2] = y; return (float) y; }
-};
-
-// The browser's WaveShaper with oversample '2x' (Chromium's UpSampler / DownSampler: a 128-tap Blackman-windowed sinc for the
-// in-between samples, a 256-tap half-band filter on the way down; 128 samples of delay in all). Measured against the browser
-// with the SHRED curve at high drive: within 2e−5.
-struct Os2xShaper
-{
-    float xb[256] {}; int xw = 0;        // input history (doubled so a window is contiguous)
-    float ub[1024] {}; int uw = 0;       // shaped 2× samples (doubled)
-    struct K
-    {
-        float up[128] {}, dn[128] {};
-        K()
-        {
-            const double a = .16, a0 = .5 * (1 - a), a1 = .5, a2 = .5 * a, pi = juce::MathConstants<double>::pi;
-            for (int i = 0; i < 128; ++i)
-            {
-                const double sx = pi * (i - 64 + .5), sinc = sx == 0 ? 1.0 : std::sin (sx) / sx, x = (i + .5) / 128;
-                up[i] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
-            }
-            for (int i = 1; i < 256; i += 2)
-            {
-                const double sx = .5 * pi * (i - 128); double sinc = sx == 0 ? 1.0 : std::sin (sx) / sx; sinc *= .5; const double x = i / 256.0;
-                dn[(i - 1) / 2] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
-            }
-        }
-    };
-    static const K& k() { static K kk; return kk; }
-    template <typename Curve> float run (float x, Curve&& curve)
-    {
-        const auto& K0 = k();
-        xb[xw] = x; xb[xw + 128] = x;
-        const float* xs = xb + xw + 128;                 // xs[−j] = x[n − j]
-        const float ev = xs[-64];
-        float od = 0; for (int j = 0; j < 128; ++j) od += K0.up[j] * xs[-j];
-        xw = (xw + 1) & 127;
-        // u[2n] and u[2n+1], shaped
-        ub[uw] = curve (ev); ub[uw + 512] = ub[uw]; const int e = uw; uw = (uw + 1) & 511;
-        ub[uw] = curve (od); ub[uw + 512] = ub[uw]; uw = (uw + 1) & 511;
-        const float* us = ub + e + 512;                  // us[−m] = u[2n − m]
-        float y = .5f * us[-128];
-        for (int j = 0; j < 128; ++j) y += K0.dn[j] * us[-(2 * j + 1)];
-        return y;
-    }
 };
 
 struct CxStage
