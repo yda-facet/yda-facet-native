@@ -78,6 +78,12 @@ int main (int argc, char** argv)
                     if (r.oscW == 7 && r.cw == nullptr) r.oscW = 0;
                 }
             }
+
+            {   // PITCH: [glR0, glT, peC, peTau, peK, peT] after the synth fields
+                int g = 72 + 2 * r.nOsc;
+                if ((int) a->size() >= g + 12) g += 12 + 2 * (int) F (g + 11);
+                if ((int) a->size() >= g + 6) { r.glR0 = (float) F (g); r.glT = F (g + 1); r.peC = (float) F (g + 2); r.peTau = juce::jmax (.001f, (float) F (g + 3)); r.peK = (float) F (g + 4); r.peT = juce::jmax (.01, F (g + 5)); }
+            }
             if (r.buf || r.nOsc > 0 || r.subG > 0 || r.nzBuf) eng.push (r);
         }
         juce::AudioBuffer<float> out; const double rate = 48000;
