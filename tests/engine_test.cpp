@@ -10,6 +10,8 @@ int main (int argc, char** argv)
     {
         auto js = juce::JSON::parse (juce::File (argv[2]));
         std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+        std::vector<std::unique_ptr<facet::CustomWave>> cws;
+        auto waveFor = [&cws] (const std::vector<float>& re, const std::vector<float>& im) { cws.push_back (std::make_unique<facet::CustomWave> (re, im)); return (const facet::CustomWave*) cws.back().get(); };
         for (auto& b : *js["buffers"].getArray())
         {
             juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb);
@@ -57,7 +59,26 @@ int main (int argc, char** argv)
             if (a->size() >= 61) for (int k = 0; k < 4; ++k) { auto& L = r.lfo[k]; const int o = 41 + k * 5; L.d = (float) F (o); L.w = (int) F (o + 1); L.kind = (int) F (o + 2); L.f = F (o + 3); L.ph = F (o + 4); }
             if (a->size() >= 64) { r.loopStart = F (61); r.loopEnd = F (62); r.fadeAt = F (63); }
             if (a->size() >= 72) { r.nOsc = juce::jlimit (0, 8, (int) F (64)); r.oscW = juce::jlimit (0, 6, (int) F (65)); r.oscG = (float) F (66); r.oscHz = F (67); r.drHz = F (68); r.drC = (float) F (69); r.subG = (float) F (70); r.sampleStop = F (71); for (int k = 0; k < r.nOsc && 73 + 2 * k < (int) a->size(); ++k) { r.oDet[k] = (float) F (72 + 2 * k); r.oPh[k] = (float) F (73 + 2 * k); } }
-            if (r.buf || r.nOsc > 0 || r.subG > 0) eng.push (r);
+
+            {   // SYNTH 2: [fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H] after the oscillators
+                const int e = 72 + 2 * r.nOsc;
+                if ((int) a->size() >= e + 12)
+                {
+                    r.oscW = juce::jlimit (0, 8, (int) F (65));
+                    r.fmR = (float) F (e); r.fmI = (float) F (e + 1); r.fmTau = juce::jmax (.001f, (float) F (e + 2));
+                    if (auto z = bufs.find ((int) F (e + 3)); z != bufs.end()) { r.nzBuf = z->second.get(); r.nzRate = F (e + 4); r.nzOff = F (e + 5); r.nzG = (float) F (e + 6); }
+                    r.dType = (int) F (e + 7); r.dDrv = (float) F (e + 8); r.dGain = (float) F (e + 9); r.dPost = F (e + 10) != 0;
+                    const int H = (int) F (e + 11);
+                    if (H > 1 && (int) a->size() >= e + 12 + 2 * H)
+                    {
+                        std::vector<float> re ((size_t) H), im ((size_t) H);
+                        for (int k = 0; k < H; ++k) { re[(size_t) k] = (float) F (e + 12 + k); im[(size_t) k] = (float) F (e + 12 + H + k); }
+                        r.cw = waveFor (re, im);
+                    }
+                    if (r.oscW == 7 && r.cw == nullptr) r.oscW = 0;
+                }
+            }
+            if (r.buf || r.nOsc > 0 || r.subG > 0 || r.nzBuf) eng.push (r);
         }
         juce::AudioBuffer<float> out; const double rate = 48000;
         eng.renderOffline (rate, 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out);
