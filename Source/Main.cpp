@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.15.0 SYNTH 2 in the app: SUPER, NOISE, FM, DIRT (wave + shaper), RANDOM and USER (engine 12)
 // 0.14.0 SYNTH in the app: sine / triangle / square / saw oscillators (unison, drift) and SUB (engine 11)
 // 0.13.0 CHOP, reverse and LOOP notes in the app (engine 10)
 // 0.12.0 SEND FX DRIVE, CRUSH and SPRING in the app; the SEND return's safety curve is now the browser's real 2x oversampled one
@@ -419,7 +420,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.14.0',engine:11,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.15.0',engine:12,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -580,7 +581,8 @@ public:
     // [track, whenMs, buf, startSec, endSec, rate, gain, pan, slv, a, d, s, r, gate, useEnv, stopSec,
     //  drvK, drvGain, foldK, foldGain, crushBits, crushGain, ftype, fq, fc, fStart, fTau, fComp, vtone, shelfDb, chokeOld, chokeTau, cap,
     //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT, 4 × LFO [d, w, kind, Hz, phase], loopStart, loopEnd, fadeAt,
-    //  nOsc, oscW, oscG, oscHz, drHz, drC, subG, sampleStop, nOsc × [detune, phase]]
+    //  nOsc, oscW, oscG, oscHz, drHz, drC, subG, sampleStop, nOsc × [detune, phase],
+    //  fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H]
     void onVoices (const juce::var& v)
     {
         if (engine == nullptr || ! engine->isRunning()) return;
@@ -614,6 +616,25 @@ public:
                 if (a->size() >= 64) { r.loopStart = F (61); r.loopEnd = F (62); r.fadeAt = F (63); }   // CHOP / LOOP: loop start, loop end, slice-end fade
                 if (a->size() >= 72)   // SYNTH: oscillators, wave, level, Hz, drift Hz / cents, sub, the sample's own stop, then [detune, start phase] per oscillator
                     { r.nOsc = juce::jlimit (0, 8, (int) F (64)); r.oscW = juce::jlimit (0, 6, (int) F (65)); r.oscG = (float) F (66); r.oscHz = F (67); r.drHz = F (68); r.drC = (float) F (69); r.subG = (float) F (70); r.sampleStop = F (71); for (int k = 0; k < r.nOsc && 73 + 2 * k < (int) a->size(); ++k) { r.oDet[k] = (float) F (72 + 2 * k); r.oPh[k] = (float) F (73 + 2 * k); } }
+
+                {   // SYNTH 2: [fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H] after the oscillators
+                    const int e = 72 + 2 * r.nOsc;
+                    if ((int) a->size() >= e + 12)
+                    {
+                        r.oscW = juce::jlimit (0, 8, (int) F (65));
+                        r.fmR = (float) F (e); r.fmI = (float) F (e + 1); r.fmTau = juce::jmax (.001f, (float) F (e + 2));
+                        if (auto z = bufs.find ((int) F (e + 3)); z != bufs.end()) { r.nzBuf = z->second.get(); r.nzRate = F (e + 4); r.nzOff = F (e + 5); r.nzG = (float) F (e + 6); }
+                        r.dType = (int) F (e + 7); r.dDrv = (float) F (e + 8); r.dGain = (float) F (e + 9); r.dPost = F (e + 10) != 0;
+                        const int H = (int) F (e + 11);
+                        if (H > 1 && (int) a->size() >= e + 12 + 2 * H)
+                        {
+                            std::vector<float> re ((size_t) H), im ((size_t) H);
+                            for (int k = 0; k < H; ++k) { re[(size_t) k] = (float) F (e + 12 + k); im[(size_t) k] = (float) F (e + 12 + H + k); }
+                            r.cw = waveFor (re, im);
+                        }
+                        if (r.oscW == 7 && r.cw == nullptr) r.oscW = 0;
+                    }
+                }
                 engine->push (r);
             }
     }
@@ -729,6 +750,17 @@ private:
     struct Part { int ch = 1, len = 0; double sr = 48000; juce::MemoryBlock bytes; void reset() { bytes.reset(); } };
     std::unique_ptr<facet::NativeEngine> engine;
     std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+    // custom waves the screen sent, built once each (off the audio thread) and kept while voices may still read them
+    std::map<std::string, std::pair<std::unique_ptr<facet::CustomWave>, juce::uint32>> waves;
+    const facet::CustomWave* waveFor (const std::vector<float>& re, const std::vector<float>& im)
+    {
+        std::string key ((const char*) re.data(), re.size() * sizeof (float)); key.append ((const char*) im.data(), im.size() * sizeof (float));
+        const auto now = juce::Time::getMillisecondCounter();
+        if (auto it = waves.find (key); it != waves.end()) { it->second.second = now; return it->second.first.get(); }
+        for (auto it = waves.begin(); it != waves.end();) { if (waves.size() > 48 && now - it->second.second > 120000) it = waves.erase (it); else ++it; }
+        auto& slot = waves[key]; slot.first = std::make_unique<facet::CustomWave> (re, im); slot.second = now;
+        return slot.first.get();
+    }
     std::map<int, Part> parts;
 };
 
