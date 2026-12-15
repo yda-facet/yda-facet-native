@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.16.0 GLIDE and PITCH ENV in the app (engine 13)
 // 0.15.0 SYNTH 2 in the app: SUPER, NOISE, FM, DIRT (wave + shaper), RANDOM and USER (engine 12)
 // 0.14.0 SYNTH in the app: sine / triangle / square / saw oscillators (unison, drift) and SUB (engine 11)
 // 0.13.0 CHOP, reverse and LOOP notes in the app (engine 10)
@@ -420,7 +421,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.15.0',engine:12,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.16.0',engine:13,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -582,7 +583,7 @@ public:
     //  drvK, drvGain, foldK, foldGain, crushBits, crushGain, ftype, fq, fc, fStart, fTau, fComp, vtone, shelfDb, chokeOld, chokeTau, cap,
     //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT, 4 × LFO [d, w, kind, Hz, phase], loopStart, loopEnd, fadeAt,
     //  nOsc, oscW, oscG, oscHz, drHz, drC, subG, sampleStop, nOsc × [detune, phase],
-    //  fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H]
+    //  fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H, glR0, glT, peC, peTau, peK, peT]
     void onVoices (const juce::var& v)
     {
         if (engine == nullptr || ! engine->isRunning()) return;
@@ -634,6 +635,12 @@ public:
                         }
                         if (r.oscW == 7 && r.cw == nullptr) r.oscW = 0;
                     }
+                }
+
+                {   // PITCH: [glR0, glT, peC, peTau, peK, peT] after the synth fields
+                    int g = 72 + 2 * r.nOsc;
+                    if ((int) a->size() >= g + 12) g += 12 + 2 * (int) F (g + 11);
+                    if ((int) a->size() >= g + 6) { r.glR0 = (float) F (g); r.glT = F (g + 1); r.peC = (float) F (g + 2); r.peTau = juce::jmax (.001f, (float) F (g + 3)); r.peK = (float) F (g + 4); r.peT = juce::jmax (.01, F (g + 5)); }
                 }
                 engine->push (r);
             }
