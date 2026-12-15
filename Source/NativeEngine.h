@@ -70,6 +70,9 @@ struct Recipe
     // linearRamp; the sample reads it every 128 samples, the oscillators every sample); PITCH ENV = peC cents on top of the detune that fall
     // away: peK = 0 an exponential (time constant peTau, after 1 ms), else a 48-point curve (1 − x)^peK over peT seconds
     float glR0 = 1; double glT = 0; float peC = 0, peTau = .05f, peK = 0; double peT = 0;
+    // XY PAD / MOD (engine 15): pm = this note follows the track's pitch / mod bus (BEND, VIB, FILTER, TREM — the screen's pmAttach);
+    // mdT = the step's own recorded modulation: 1 VIB (mdD cents), 2 TREM (+mdD on the level), 3 FILTER (+mdD cents on the filter), a sine at mdHz from the note's start
+    bool pm = false; int mdT = 0; float mdD = 0, mdHz = 5.6f;
     int nid = 0;                  // KEY (engine 14): the note's id, so a key-up can release it (0: not released from outside)
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
@@ -244,7 +247,8 @@ struct LfoTables
 };
 
 struct Duck { int track; double whenMs; float depth; };
-struct RelEv { int track; double whenMs; int nid; };   // KEY: a key-up releases note nid at whenMs (like the screen's voiceRelease)
+struct RelEv { int track; double whenMs; int nid; };
+struct PmEv { int track; double whenMs; float b, vd, vhz, vtau, td, cd; };   // XY PAD: the bus's targets (cents, cents, Hz, s, level, cents)   // KEY: a key-up releases note nid at whenMs (like the screen's voiceRelease)
 
 //==============================================================================
 // The browser's biquad (Web Audio spec, Audio EQ Cookbook). LP/HP take Q in dB, BP takes it as a plain number.
@@ -1535,7 +1539,11 @@ struct Track
 {
     static constexpr int maxVoices = 16;
     Voice voices[maxVoices];
-    juce::int64 relAt[8] {}; int relId[8] {}; int nRel = 0;   // KEY releases waiting for their note to start
+    juce::int64 relAt[8] {}; int relId[8] {}; int nRel = 0;
+    // XY PAD bus (the screen's pmBus): targets, current values (one-pole like setTargetAtTime), the free-running VIB and TREM sines,
+    // and this block's values per sample for the notes that follow it
+    float pmT[5] { 0, 0, 5.6f, 0, 0 }, pmV[5] { 0, 0, 5.6f, 0, 0 }, pmVtau = .2f; double vibPh = 0, tremPh = 0; bool pmOn = false;
+    std::vector<float> pmDet = std::vector<float> (8192), pmTrem = std::vector<float> (8192), pmCut = std::vector<float> (8192);   // KEY releases waiting for their note to start
     struct Dirt { Os2xShaper sh[3]; float cu[2048] {}; };
     std::vector<Dirt> dirt = std::vector<Dirt> ((size_t) maxVoices);   // DIRT shaper state and curve per voice slot (on the heap)
     std::atomic<float> vol { .9f }, hz { 10.f }, wet { 0.f };
@@ -1636,6 +1644,15 @@ public:
         ring[(size_t) (n1 > 0 ? s1 : s2)] = r;
         fifo.finishedWrite (1);
         return true;
+    }
+
+    void pushPm (const PmEv& e)
+    {
+        int s1, n1, s2, n2;
+        pmFifo.prepareToWrite (1, s1, n1, s2, n2);
+        if (n1 + n2 < 1) return;
+        pmRing[(size_t) (n1 > 0 ? s1 : s2)] = e;
+        pmFifo.finishedWrite (1);
     }
 
     void pushRelease (const RelEv& e)
@@ -1840,6 +1857,16 @@ private:
             }
             nWait = keep;
         }
+
+        pmFifo.prepareToRead (pmFifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k)
+        {
+            const auto& e = pmRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
+            if (e.track < 0 || e.track >= numTracks) continue;
+            auto& t = tracks[e.track];
+            t.pmT[0] = e.b; t.pmT[1] = e.vd; t.pmT[2] = e.vhz; t.pmT[3] = e.td; t.pmT[4] = e.cd; t.pmVtau = juce::jmax (.005f, e.vtau); t.pmOn = true;
+        }
+        pmFifo.finishedRead (n1 + n2);
 
         relFifo.prepareToRead (relFifo.getNumReady(), s1, n1, s2, n2);
         for (int k = 0; k < n1 + n2; ++k)
@@ -2061,6 +2088,23 @@ private:
         float* L = t.out.getWritePointer (0); float* R = t.out.getWritePointer (1);
         juce::FloatVectorOperations::clear (L, n); juce::FloatVectorOperations::clear (R, n);
 
+        // XY PAD bus for this block: BEND (12 ms), VIB depth / TREM depth / FILTER (30 ms), VIB rate (50 ms spinning, else 200 ms)
+        if (t.pmOn)
+        {
+            const float cB = (float) (1.0 - std::exp (-1.0 / (.012 * rate))), cM = (float) (1.0 - std::exp (-1.0 / (.03 * rate))), cR = (float) (1.0 - std::exp (-1.0 / (t.pmVtau * rate)));
+            bool idle = true;
+            for (int i = 0; i < n && i < 8192; ++i)
+            {
+                t.pmV[0] += (t.pmT[0] - t.pmV[0]) * cB; t.pmV[1] += (t.pmT[1] - t.pmV[1]) * cM; t.pmV[2] += (t.pmT[2] - t.pmV[2]) * cR;
+                t.pmV[3] += (t.pmT[3] - t.pmV[3]) * cM; t.pmV[4] += (t.pmT[4] - t.pmV[4]) * cM;
+                t.pmDet[(size_t) i] = t.pmV[0] + t.pmV[1] * (float) std::sin (juce::MathConstants<double>::twoPi * t.vibPh);
+                t.pmTrem[(size_t) i] = t.pmV[3] * (float) std::sin (juce::MathConstants<double>::twoPi * t.tremPh);
+                t.pmCut[(size_t) i] = t.pmV[4];
+                t.vibPh += t.pmV[2] / rate; t.vibPh -= std::floor (t.vibPh); t.tremPh += 6.2 / rate; t.tremPh -= std::floor (t.tremPh);
+            }
+            for (int k = 0; k < 5; ++k) if (k != 2 && (std::abs (t.pmT[k]) > 1.0e-4f || std::abs (t.pmV[k]) > 1.0e-4f)) idle = false;
+            if (idle) { t.pmOn = false; for (int k = 0; k < 5; ++k) if (k != 2) t.pmV[k] = 0; }
+        }
         const bool baked = t.bake != nullptr && t.bake->state == 3;
         if (! baked)
         {
@@ -2304,6 +2348,7 @@ private:
     }
 
     static bool r_lfo (const Voice& v, int k) { return v.rc.lfo[k].d > 0; }
+    static double mdV (const Recipe& r, double t, int type) { return r.mdT == type ? r.mdD * std::sin (juce::MathConstants<double>::twoPi * r.mdHz * t) * (type == 3 ? 0.0 : 1.0) + (type == 3 ? r.mdD : 0.0) : 0.0; }
     static double glide (const Recipe& r, double t) { return r.glT > 0 && r.glR0 != 1 && t < r.glT ? r.glR0 + (1.0 - r.glR0) * t / r.glT : 1.0; }
     static double penv (const Recipe& r, double t)
     {
@@ -2342,6 +2387,8 @@ private:
         const bool lfP = r_lfo (v, 0), lfC = r_lfo (v, 1), lfA = r_lfo (v, 2), lfN = r_lfo (v, 3);
         const auto& r = v.rc;
         const bool hasB = r.buf != nullptr, hasO = r.nOsc > 0 || r.subG > 0 || r.nzBuf != nullptr;
+        const bool pmOn = r.pm && tk.pmOn;
+        auto pmD = [&] (int i) -> double { return pmOn && i < 8192 ? (double) tk.pmDet[(size_t) i] : 0.0; };
         auto& DD = tk.dirt[(size_t) v.slot]; const float* dcu = DD.cu; auto& dsh = DD.sh;
         const float* s0 = hasB ? r.buf->data.getReadPointer (0) : nullptr;
         const float* s1 = hasB ? r.buf->data.getReadPointer (v.stereo ? 1 : 0) : nullptr;
@@ -2385,7 +2432,7 @@ private:
             if (i2 > last) i2 = v.lE > 0 ? juce::jlimit (0, last, (int) (v.pos + 1 - v.lD)) : last;
             l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
             rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
-            if ((r.kfmI > 0 || lfP || r.glT > 0 || r.peC != 0) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
+            if ((r.kfmI > 0 || lfP || r.glT > 0 || r.peC != 0 || pmOn || r.mdT == 1) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
             {
                 const double t = (double) (age == 0 ? 0 : age) / rate;
                 double cents = 0;
@@ -2395,6 +2442,7 @@ private:
                     cents += I * std::sin (juce::MathConstants<double>::twoPi * r.kfmHz * t);
                 }
                 if (lfP) cents += r.lfo[0].d * 1200.0 * LT.value (r.lfo[0], t);
+                cents += pmD (i) + mdV (r, t, 1);
                 v.fmMul = std::exp2 ((cents + penv (r, t)) / 1200.0) * glide (r, t);
             }
             v.pos += step * v.fmMul;
@@ -2411,6 +2459,7 @@ private:
                     c += I * std::sin (juce::MathConstants<double>::twoPi * r.kfmHz * t);
                 }
                 if (lfP) c += r.lfo[0].d * 1200.0 * LT.value (r.lfo[0], t);
+                c += pmD (i) + mdV (r, t, 1);
                 float o = 0;
                 if (r.nOsc > 0)
                 {
@@ -2492,9 +2541,10 @@ private:
                     v.fcur += (r.fc - v.fcur) * (1.0 - std::pow (1.0 - v.fCoef, 8.0));
                     re = true;
                 }
-                if (lfC && (age & 1) == 0)   // CUTOFF LFO: ±depth × 3600 cents on the filter (the browser recomputes every sample; every 2nd is within 0.1 dB)
-                    v.filt.set (r.ftype, v.fcur * std::exp2 (r.lfo[1].d * 3.0 * LT.value (r.lfo[1], tPost)), r.fq, rate);
-                else if (re && ! lfC) v.filt.set (r.ftype, v.fcur, r.fq, rate);
+                const double xc = (pmOn ? tk.pmCut[(size_t) i] : 0.f) + mdV (r, tPost, 3);   // XY FILTER / the step's FILTER mod: cents on the filter
+                if ((lfC || xc != 0) && (age & 1) == 0)   // CUTOFF LFO: ±depth × 3600 cents on the filter (the browser recomputes every sample; every 2nd is within 0.1 dB)
+                    v.filt.set (r.ftype, v.fcur * std::exp2 ((lfC ? r.lfo[1].d * 3.0 * LT.value (r.lfo[1], tPost) : 0.0) + xc / 1200.0), r.fq, rate);
+                else if (re && ! lfC && xc == 0) v.filt.set (r.ftype, v.fcur, r.fq, rate);
                 l = v.filt.run (0, l) * r.fComp; rr = v.filt.run (1, rr) * r.fComp;
             }
             if (r.vtone > 0) { l = v.vt.run (0, l); rr = v.vt.run (1, rr); }
@@ -2510,6 +2560,7 @@ private:
                 else if (r.dcv > 0) g *= (float) std::pow (1.0 - x, 1.0 + r.dcv * 4.0);
                 else { const double a2 = std::abs (r.dcv); g *= (float) ((1.0 + a2 * 2.5 * std::pow (x, .8)) * (1.0 - std::pow (x, 8.0))); }
             }
+            g += (pmOn ? tk.pmTrem[(size_t) i] : 0.f) + (float) mdV (r, tPost, 2);   // XY TREM / the step's TREM mod: added to the level
             if (lfA) g *= 1.f - r.lfo[2].d * .5f + r.lfo[2].d * .5f * LT.value (r.lfo[2], tPost);
             if (lfN) panGains (v, v.pan0 + r.lfo[3].d * LT.value (r.lfo[3], tPost));
             if (v.killAt >= 0 && s >= v.killAt) { v.killGain += (0.f - v.killGain) * v.killCoef; g *= v.killGain; }
@@ -2592,6 +2643,8 @@ private:
     juce::AbstractFifo duckFifo { 256 };
     std::vector<Duck> duckRing = std::vector<Duck> (256);
     juce::AbstractFifo relFifo { 256 };
+    juce::AbstractFifo pmFifo { 512 };
+    std::vector<PmEv> pmRing = std::vector<PmEv> (512);
     std::vector<RelEv> relRing = std::vector<RelEv> (256);
 };
 } // namespace facet
