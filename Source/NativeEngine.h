@@ -73,6 +73,12 @@ struct Recipe
     // XY PAD / MOD (engine 15): pm = this note follows the track's pitch / mod bus (BEND, VIB, FILTER, TREM — the screen's pmAttach);
     // mdT = the step's own recorded modulation: 1 VIB (mdD cents), 2 TREM (+mdD on the level), 3 FILTER (+mdD cents on the filter), a sine at mdHz from the note's start
     bool pm = false; int mdT = 0; float mdD = 0, mdHz = 5.6f;
+    juce::uint32 chkMask = 0;
+    // ACID / LADDER (0.23.0): the screen's td-ladder worklet (zero-delay feedback, tanh in the loop); −1 = none, 0 = 4-pole, 1 = 3-pole ACID
+    int ldMode = -1; float ldRes = .3f, ldDrive = 1, ldDet = 0, ldAcc = 1;
+    // stacked filters (0.23.0): the other filter types switched on, in order — 1 LP, 2 HP, 3 BP (biquad + level) or 8 LADDER / 9 ACID
+    struct XFilt { int type = 0; float fc = 20000, fStart = 0, fTau = .01f, q = .7f, comp = 1, res = .3f, drive = 1; };
+    XFilt xf[4]; int nXf = 0;   // CHOKE GROUP (0.23.0): this note cuts the last note of these other tracks
     int nid = 0;                  // KEY (engine 14): the note's id, so a key-up can release it (0: not released from outside)
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
@@ -580,6 +586,19 @@ struct Os2xShaper
         return d.run (curve (e), curve (o));
     }
 };
+// WaveShaper oversample '4x': up 2× → up 2× → curve → down 2× → down 2×
+struct Os4xShaper
+{
+    Up2 u1, u2; Dn2 d2, d1;
+    template <typename Curve> float run (float x, Curve&& curve)
+    {
+        float e, o, a0, a1, b0, b1;
+        u1.run (x, e, o);
+        u2.run (e, a0, a1); u2.run (o, b0, b1);
+        const float y0 = d2.run (curve (a0), curve (a1)), y1 = d2.run (curve (b0), curve (b1));
+        return d1.run (y0, y1);
+    }
+};
 
 //==============================================================================
 // The browser's DynamicsCompressorNode (the Web Audio "dynamics compressor kernel"): 6 ms look-ahead, a static curve with a
@@ -702,7 +721,7 @@ struct CompKernel
 // One effect in one slot of one board — its own state (delay lines, room, filter) and the slot's dry / wet levels.
 struct FxProc
 {
-    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6, grain = 7, flanger = 8, multi = 9, tremolo = 10, comp = 11 };
+    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6, grain = 7, flanger = 8, multi = 9, tremolo = 10, comp = 11, graph = 12 };
     int type = none; double sr = 48000;
     // DRIVE / CRUSH: gain → 2× oversampled curve → low-pass → level;  SPRING: high-pass 180 → soft curve → the screen's tank → low-pass
     std::vector<float> curve; float curveKey = -1; Os2xShaper os[2]; float preG = 1, preGT = 1, outG = .6f, outGT = .6f; Biquad hp; bool shInit = false;
@@ -731,6 +750,15 @@ struct FxProc
     double trPh = 0; float trHz = 440, trHzT = 2, trD = .5f, trDT = 0; int trW = 2; bool trInit = false;
     // COMP: the browser's compressor (attack 5 ms, knee 6) and its make-up
     CompKernel ck; float ckTh = -24, ckThT = -24, ckRa = 12, ckRaT = 12, ckRl = .25f, ckRlT = .25f, ckMk = 1, ckMkT = 1; bool ckInit = false;
+
+    // GRAPH (the circuit models TUBE AMP, 不死鳥ブルース, Poko-chin): the screen describes its own node graph — gains, biquads,
+    // wave shapers (4× oversampled, their curves sent once), a DC offset and a compressor — and this plays it node for node
+    struct GNode
+    {
+        int kind = 0, bt = 0, os = 4, pOff = 0, nP = 0; std::vector<int> ins; float cur[5] {}; bool init = false, bqInit = false;
+        Biquad bq; std::shared_ptr<const std::vector<float>> cu; Os4xShaper o4[2]; Os2xShaper o2[2]; CompKernel ck; std::vector<float> buf;
+    };
+    std::vector<GNode> gn; std::vector<int> gOut, gMap; std::unique_ptr<std::atomic<float>[]> gT; int gTn = 0; Biquad gDc; std::vector<float> gIn;
 
     void init (int t, double rate)
     {
@@ -776,6 +804,7 @@ public:
     //   t: 1 DELAY p=[seconds, feedback, toneHz] · 2 REVERB p=[preDelaySec, toneHz] + ir (sample id) · 3 FILTER p=[1 LP | 2 HP, Hz, Q dB, LFO cents, LFO Hz] · 0 pass
     //      4 DRIVE · 5 CRUSH · 6 SPRING (0.12.0) · 7 GRAIN p=[size, density, spray, freeze, position] · 8 FLANGER p=[LFO Hz, depth s, feedback] (0.21.0)
     //      9 LPF/HPF/BPF p=[mode, stages, Hz, Q last, Q others] · 10 TREMOLO p=[Hz, depth, wave] · 11 COMP p=[threshold, ratio, release s, make-up] (0.22.0)
+    //      12 GRAPH (the circuit models) g={sig, n, e} — see makeGraph (0.23.0)
     //   src: −1 = the board's IN, j = the j-th slot of this list (slots come in signal order)
     void setPlan (const juce::var& v, std::function<const SampleBuf* (int)> buf)
     {
@@ -921,6 +950,13 @@ public:
         return true;
     }
 
+    // message thread: a wave-shaper curve for the circuit models (kept for the session; a few KB each)
+    void setCurve (const juce::String& k, std::vector<float> d)
+    {
+        const std::lock_guard<std::mutex> bl (buildMx);
+        curves[k] = std::make_shared<const std::vector<float>> (std::move (d));
+    }
+
     // the glue's room (sample id) on the message thread: built once like a REVERB room
     ConvInst* masterRoom (int id, std::function<const SampleBuf* (int)> buf)
     {
@@ -1032,6 +1068,7 @@ private:
             else if (f->type == FxProc::multi) runMulti (*f, xL, xR, wL, wR, n);
             else if (f->type == FxProc::tremolo) runTremolo (*f, xL, xR, wL, wR, n);
             else if (f->type == FxProc::comp) runComp (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::graph && f->gT != nullptr) runGraph (*f, xL, xR, wL, wR, n);
         }
         for (int i = 0; i < n; ++i)
         {
@@ -1259,6 +1296,120 @@ private:
         for (int i = 0; i < n; ++i) { f.ckMk += (f.ckMkT - f.ckMk) * k04; yL[i] *= f.ckMk; yR[i] *= f.ckMk; }
     }
 
+    // message thread: the node list {sig, n:[[kind, …]], e:[[from, to]]} (from / to: node index, −1 = the effect's input, −2 = its output)
+    //   kinds: "g" gain [g] · "b" biquad [type, Hz, Q, gain dB] · "w" shaper [curve key, oversample] · "c" constant [offset] · "k" compressor [threshold, knee, ratio, attack, release]
+    bool makeGraph (FxProc& f, const juce::var& g)
+    {
+        auto* ns = g["n"].getArray(); auto* es = g["e"].getArray();
+        if (ns == nullptr || es == nullptr || ns->size() > 64) return false;
+        const int N = ns->size(); f.gn.clear(); f.gn.resize ((size_t) N); f.gOut.clear(); int off = 0;
+        for (int i = 0; i < N; ++i)
+        {
+            const juce::var d = (*ns)[i]; auto& G = f.gn[(size_t) i]; const juce::String k = d[0].toString();
+            G.kind = k == "g" ? 1 : k == "b" ? 2 : k == "w" ? 3 : k == "c" ? 4 : k == "k" ? 5 : 0;
+            if (G.kind == 0) return false;
+            G.nP = G.kind == 1 ? 1 : G.kind == 2 ? 3 : G.kind == 3 ? 0 : G.kind == 4 ? 1 : 5;
+            if (G.kind == 2) G.bt = (int) d[1];
+            if (G.kind == 3)
+            {
+                const auto it = curves.find (d[1].toString()); if (it == curves.end()) return false;
+                G.cu = it->second; G.os = (int) d[2];
+            }
+            G.pOff = off; off += G.nP; G.buf.assign ((size_t) (2 * mb), 0.f);
+        }
+        for (auto& e : *es)
+        {
+            const int a = (int) e[0], b = (int) e[1];
+            if (b == -2) f.gOut.push_back (a); else if (b >= 0 && b < N) f.gn[(size_t) b].ins.push_back (a); else return false;
+        }
+        // the nodes in signal order (inputs first)
+        std::vector<int> order, state ((size_t) N, 0); bool bad = false;
+        std::function<void (int)> visit = [&] (int i) { if (state[(size_t) i] == 2) return; if (state[(size_t) i] == 1) { bad = true; return; } state[(size_t) i] = 1; for (int s2 : f.gn[(size_t) i].ins) if (s2 >= 0) visit (s2); state[(size_t) i] = 2; order.push_back (i); };
+        for (int i = 0; i < N; ++i) visit (i);
+        if (bad) return false;
+        std::vector<FxProc::GNode> sorted; std::vector<int> pos ((size_t) N);
+        for (int j = 0; j < N; ++j) pos[(size_t) order[(size_t) j]] = j;
+        for (int j = 0; j < N; ++j) { sorted.push_back (std::move (f.gn[(size_t) order[(size_t) j]])); for (auto& s2 : sorted.back().ins) if (s2 >= 0) s2 = pos[(size_t) s2]; }
+        for (auto& o : f.gOut) if (o >= 0) o = pos[(size_t) o];
+        f.gn = std::move (sorted);
+        f.gTn = off; f.gT.reset (new std::atomic<float>[(size_t) juce::jmax (1, off)]);
+        for (int i = 0; i < off; ++i) f.gT[(size_t) i].store (0.f);
+        f.gIn.assign ((size_t) (2 * mb), 0.f);
+        f.gDc.set (2, 8, .5, sr);
+        // remember where each node's targets come from (the description's order)
+        f.gMap.assign ((size_t) N, 0); for (int j = 0; j < N; ++j) f.gMap[(size_t) j] = order[(size_t) j];
+        return true;
+    }
+    // message thread: this plan's knob targets (the gliding happens on the audio thread)
+    void setGraph (FxProc& f, const juce::var& g)
+    {
+        auto* ns = g["n"].getArray(); if (ns == nullptr || f.gT == nullptr) return;
+        for (int j = 0; j < (int) f.gn.size(); ++j)
+        {
+            auto& G = f.gn[(size_t) j]; const int i = f.gMap[(size_t) j]; if (i >= ns->size()) continue;
+            const juce::var d = (*ns)[i];
+            const int first = G.kind == 2 ? 2 : 1;
+            for (int k = 0; k < G.nP; ++k) f.gT[(size_t) (G.pOff + k)].store ((float) (double) d[first + k]);
+        }
+    }
+
+    void runGraph (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const float k04 = cf (.04, rate), kb = 1.f - std::pow (1.f - k04, (float) n);
+        const int M = mb; float* iL = f.gIn.data(); float* iR = iL + M;
+        for (auto& G : f.gn)
+        {
+            float t[5]; for (int k = 0; k < G.nP; ++k) t[k] = f.gT[(size_t) (G.pOff + k)].load (std::memory_order_relaxed);
+            if (! G.init) { for (int k = 0; k < G.nP; ++k) G.cur[k] = t[k]; G.init = true; }
+            float* oL = G.buf.data(); float* oR = oL + M;
+            if (G.kind != 4)
+            {
+                std::fill_n (iL, n, 0.f); std::fill_n (iR, n, 0.f);
+                for (int s2 : G.ins)
+                {
+                    const float* aL = s2 < 0 ? xL : f.gn[(size_t) s2].buf.data(); const float* aR = s2 < 0 ? xR : aL + M;
+                    juce::FloatVectorOperations::add (iL, aL, n); juce::FloatVectorOperations::add (iR, aR, n);
+                }
+            }
+            if (G.kind == 1)
+                for (int i = 0; i < n; ++i) { G.cur[0] += (t[0] - G.cur[0]) * k04; oL[i] = iL[i] * G.cur[0]; oR[i] = iR[i] * G.cur[0]; }
+            else if (G.kind == 2)
+                for (int i = 0; i < n; ++i)
+                {
+                    const float a = G.cur[0], b = G.cur[1], c = G.cur[2];
+                    for (int k = 0; k < 3; ++k) G.cur[k] += (t[k] - G.cur[k]) * k04;
+                    if (! G.bqInit || a != G.cur[0] || b != G.cur[1] || c != G.cur[2]) { G.bq.set (G.bt, G.cur[0], G.cur[1], rate, G.cur[2]); G.bqInit = true; }
+                    oL[i] = G.bq.run (0, iL[i]); oR[i] = G.bq.run (1, iR[i]);
+                }
+            else if (G.kind == 3)
+            {
+                const auto& C = *G.cu; const int CN = (int) C.size();
+                auto cv = [&C, CN] (float v) { if (CN < 2) return v; const float p = (v + 1.f) * .5f * (float) (CN - 1); if (p <= 0) return C[0]; if (p >= (float) (CN - 1)) return C[(size_t) CN - 1]; const int k = (int) p; return C[(size_t) k] + (C[(size_t) k + 1] - C[(size_t) k]) * (p - (float) k); };
+                for (int i = 0; i < n; ++i)
+                {
+                    if (G.os == 4) { oL[i] = G.o4[0].run (iL[i], cv); oR[i] = G.o4[1].run (iR[i], cv); }
+                    else if (G.os == 2) { oL[i] = G.o2[0].run (iL[i], cv); oR[i] = G.o2[1].run (iR[i], cv); }
+                    else { oL[i] = cv (iL[i]); oR[i] = cv (iR[i]); }
+                }
+            }
+            else if (G.kind == 4)
+                for (int i = 0; i < n; ++i) { G.cur[0] += (t[0] - G.cur[0]) * k04; oL[i] = oR[i] = G.cur[0]; }
+            else if (G.kind == 5)
+            {
+                for (int k = 0; k < 5; ++k) G.cur[k] += (t[k] - G.cur[k]) * kb;
+                std::copy_n (iL, n, oL); std::copy_n (iR, n, oR);
+                G.ck.process (oL, oR, n, rate, G.cur[0], G.cur[2], G.cur[3], G.cur[4], 1.f, G.cur[1]);
+            }
+        }
+        std::fill_n (yL, n, 0.f); std::fill_n (yR, n, 0.f);
+        for (int s2 : f.gOut)
+        {
+            const float* aL = s2 < 0 ? xL : f.gn[(size_t) s2].buf.data(); const float* aR = s2 < 0 ? xR : aL + M;
+            juce::FloatVectorOperations::add (yL, aL, n); juce::FloatVectorOperations::add (yR, aR, n);
+        }
+        for (int i = 0; i < n; ++i) { yL[i] = f.gDc.run (0, yL[i]); yR[i] = f.gDc.run (1, yR[i]); }   // the screen's DC blocker after every circuit model
+    }
+
     void runFilter (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
     {
         const double rate = sr;
@@ -1385,11 +1536,19 @@ private:
                         S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
                         if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
                         if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 9) S.src[S.nSrc++] = (int) x;
-                        if (S.type >= 1 && S.type <= 11)
+                        if (S.type >= 1 && S.type <= 12)
                         {
-                            const juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
+                            juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
+                            if (S.type == 12) key += ":" + sv["g"]["sig"].toString();   // a different circuit is a different effect
+                            if (S.type == 12 && procs.count (key) == 0)
+                            {
+                                auto fp = std::make_unique<FxProc>(); fp->init (S.type, sr);
+                                if (! makeGraph (*fp, sv["g"])) { ++B.nSlots; continue; }   // a curve not here yet: pass for now
+                                procs[key].p = std::move (fp);
+                            }
                             auto& pp = procs[key];
                             if (pp.p == nullptr) { pp.p = std::make_unique<FxProc>(); pp.p->init (S.type, sr); }
+                            if (S.type == 12) setGraph (*pp.p, sv["g"]);
                             pp.seen = now; used[key] = true; S.proc = pp.p.get();
                             if (S.type == 2 || S.type == 6) S.ir = room (B.id, (int) sv["ir"], now);
                             if ((S.type == 2 || S.type == 6) && S.ir == nullptr) S.proc = nullptr;   // no room / tank yet: pass
@@ -1461,6 +1620,7 @@ private:
     struct ProcE { std::unique_ptr<FxProc> p; double seen = 0; };
     struct RoomE { std::unique_ptr<ConvInst> c; double seen = 0; };
     std::map<juce::String, ProcE> procs;
+    std::map<juce::String, std::shared_ptr<const std::vector<float>>> curves;   // wave-shaper curves the screen sent (facetNatCurve)
     std::map<juce::String, RoomE> rooms;
     std::map<int, std::unique_ptr<FxBoardRt>> boardsRt;
     std::function<const SampleBuf* (int)> getBuf;
@@ -1484,6 +1644,9 @@ public:
 namespace facet
 {
 //==============================================================================
+// the td-ladder worklet's state for one node: 2 channels × 4 poles, and its silence watch
+struct LadderState { double s[2][4] {}; float fade = 1, pk = 0; int sil = 0; };
+
 struct Voice
 {
     bool active = false;
@@ -1500,6 +1663,7 @@ struct Voice
     int lat = 0;                  // the browser's 2x-oversampled shaper is heard 128 samples later; matched so timing is the same
     Biquad filt, vt, shelf;
     double fcur = 0, fCoef = 0, clkPos = 0, fmMul = 1;
+    LadderState ld, xld[4]; Biquad xbq[4]; double xfc[4] {};   // ladder states (main + stacked), stacked biquads and their cutoffs
     float pan0 = 0;                 // the note's own pan (the PAN LFO moves around it)
     float gl = 1, gr = 1, xl = 0, xr = 0;   // StereoPanner gains (gl/gr) and cross terms for stereo sources
     bool stereo = false;
@@ -1775,6 +1939,7 @@ struct Track
     static constexpr int maxVoices = 16;
     Voice voices[maxVoices];
     juce::int64 relAt[8] {}; int relId[8] {}; int nRel = 0;
+    juce::int64 chkAt[8] {}; int nChk = 0;   // CHOKE GROUP cuts from the screen waiting for their moment
     // XY PAD bus (the screen's pmBus): targets, current values (one-pole like setTargetAtTime), the free-running VIB and TREM sines,
     // and this block's values per sample for the notes that follow it
     float pmT[5] { 0, 0, 5.6f, 0, 0 }, pmV[5] { 0, 0, 5.6f, 0, 0 }, pmVtau = .2f; double vibPh = 0, tremPh = 0; bool pmOn = false;
@@ -1819,19 +1984,6 @@ struct DkHit { int track; double whenMs; float g, r; };
 //   → 120 Hz split: highs through the master compressor → soft clipper (4× oversampled) → out
 // The screen sends the settings (facetNatMaster) when they change; levels and filters glide like its setTargetAtTime.
 
-// WaveShaper oversample '4x': up 2× → up 2× → curve → down 2× → down 2×
-struct Os4xShaper
-{
-    Up2 u1, u2; Dn2 d2, d1;
-    template <typename Curve> float run (float x, Curve&& curve)
-    {
-        float e, o, a0, a1, b0, b1;
-        u1.run (x, e, o);
-        u2.run (e, a0, a1); u2.run (o, b0, b1);
-        const float y0 = d2.run (curve (a0), curve (a1)), y1 = d2.run (curve (b0), curve (b1));
-        return d1.run (y0, y1);
-    }
-};
 
 struct MasterDesc
 {
@@ -2343,6 +2495,7 @@ public:
 
     // the SEND board plan (the SEND FX board above); getBuf finds the samples the screen sent (the REVERB rooms)
     void setFx (const juce::var& v, std::function<const SampleBuf* (int)> getBuf) { fx.setPlan (v, std::move (getBuf)); }
+    void setCurve (const juce::String& k, std::vector<float> d) { fx.setCurve (k, std::move (d)); }
 
     // Offline rendering for tests: pretend a device at `rate` and render `n` samples into `out` (stereo).
     void renderOffline (double rate, int blockSize, int total, juce::AudioBuffer<float>& out, std::function<void (int)> eachBlock = {})
@@ -2435,6 +2588,7 @@ private:
             }
             nWait = keep;
         }
+        flushChk (n, rate);
 
         pmFifo.prepareToRead (pmFifo.getNumReady(), s1, n1, s2, n2);
         for (int k = 0; k < n1 + n2; ++k)
@@ -2450,13 +2604,15 @@ private:
         for (int k = 0; k < n1 + n2; ++k)
         {
             const auto& e = relRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
-            if (e.track < 0 || e.track >= numTracks || e.nid <= 0) continue;
+            if (e.track < 0 || e.track >= numTracks || e.nid == 0 || e.nid < -1) continue;
             auto& t = tracks[e.track]; const juce::int64 at = juce::jmax (sampleNow, toSample (e.whenMs));
+            if (e.nid == -1) { if (t.nChk < 8) t.chkAt[t.nChk++] = at; continue; }   // a CHOKE GROUP hit the screen played: the track's last note stops (at its moment)
             bool hit = false;
             for (auto& v : t.voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
             if (! hit && t.nRel < 8) { t.relAt[t.nRel] = at; t.relId[t.nRel] = e.nid; ++t.nRel; }
         }
         relFifo.finishedRead (n1 + n2);
+        flushChk (n, rate);
 
         duckFifo.prepareToRead (duckFifo.getNumReady(), s1, n1, s2, n2);
         for (int k = 0; k < n1 + n2; ++k)
@@ -2630,6 +2786,7 @@ private:
         v = Voice();
         v.active = true; v.rc = r;
         v.slot = (int) (slot - t.voices);
+        if (r.chkMask != 0) for (int j = 0; j < numTracks && j < 32; ++j) if (j != r.track && ((r.chkMask >> j) & 1u)) chokeLast (tracks[j], at, rate);
         if (r.nid > 0)   // a key-up that came before the note started
             for (int k = 0; k < t.nRel; ++k) if (t.relId[k] == r.nid) { v.relAbs = t.relAt[k]; t.relAt[k] = t.relAt[t.nRel - 1]; t.relId[k] = t.relId[t.nRel - 1]; --t.nRel; break; }
         if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
@@ -2655,9 +2812,11 @@ private:
             }
             v.stereo = b.data.getNumChannels() > 1;
         }
+        for (int x = 0; x < r.nXf; ++x) { v.xfc[x] = r.xf[x].fStart > 0 ? r.xf[x].fStart : r.xf[x].fc; if (r.xf[x].type < 8) v.xbq[x].set (r.xf[x].type, v.xfc[x], r.xf[x].q, rate); else v.stereo = true; }
+        if (r.ldMode >= 0) v.stereo = true;   // the ladder worklet always gives 2 channels, so the panner treats the note as stereo
         v.pan0 = r.pan; panGains (v, r.pan);
         for (auto& L : v.rc.lfo) if (L.d > 0 && L.kind == 0) ChromeOsc::prep (L.f, rate, L.r1, L.r2, L.fac);
-        if (r.ftype)
+        if (r.ftype || r.ldMode >= 0)
         {
             v.fcur = r.fStart > 0 ? r.fStart : r.fc;
             v.fCoef = 1.0 - std::exp (-1.0 / (juce::jmax (.005f, r.fTau) * rate));
@@ -2666,6 +2825,62 @@ private:
         if (r.vtone > 0) v.vt.set (1, r.vtone, .5, rate);
         if (r.shelfDb != 0) v.shelf.set (4, 3500, 0, rate, r.shelfDb);
         v.env = (r.useEnv && r.a > 0) ? 0.f : 1.f;
+    }
+
+    // CHOKE GROUP: the track's most recent note that is still sounding stops fast (the screen's killVoice: 6 ms)
+    static void chokeLast (Track& t, juce::int64 at, double rate)
+    {
+        Voice* last = nullptr;
+        for (auto& v : t.voices) if (v.active && v.killAt < 0 && v.startSample <= at && (last == nullptr || v.startSample > last->startSample)) last = &v;
+        if (last != nullptr) kill (*last, at, .006f, rate);
+    }
+
+    // the screen's td-ladder, sample for sample: its resonance eases below self-oscillation after 120 ms of silent input
+    static void ladder (LadderState& st, int mode, double res, double dr, float acc, float& l, float& rr, double fc, double rate, juce::int64 age)
+    {
+        const float pk = juce::jmax (std::abs (l), std::abs (rr)); st.pk = juce::jmax (st.pk, pk);
+        if ((age & 127) == 127)
+        {
+            if (st.pk > 1.0e-4f) { st.sil = 0; st.fade = 1; }
+            else { st.sil += 128; if (st.sil > rate * .12) st.fade = (float) juce::jmax (0.0, st.fade - 128.0 / (rate * .08)); }
+            st.pk = 0;
+        }
+        const bool m3 = mode == 1;
+        const double kFull = m3 ? res * 7.2 : res * 3.95, kSafe = m3 ? 7.2 : 3.6, k = st.fade >= 1 ? kFull : juce::jmin (kFull, kSafe + (kFull - kSafe) * st.fade), comp = m3 ? 1 + kFull * .18 : 1 + kFull * .55;
+        fc = juce::jlimit (20.0, rate * .45, fc);
+        const double g = std::tan (juce::MathConstants<double>::pi / rate * fc), G = g / (1 + g), d = 1 / (1 + g);
+        for (int c = 0; c < 2; ++c)
+        {
+            double* s = st.s[c]; const double xin = (c ? rr : l) * dr; double y;
+            if (m3)
+            {
+                const double S = (G * G * s[0] + G * s[1] + s[2]) * d, u = std::tanh ((xin - k * S) / (1 + k * G * G * G));
+                double vv = (u - s[0]) * G; const double y1 = vv + s[0]; s[0] = y1 + vv;
+                vv = (y1 - s[1]) * G; const double y2 = vv + s[1]; s[1] = y2 + vv;
+                vv = (y2 - s[2]) * G; const double y3 = vv + s[2]; s[2] = y3 + vv;
+                y = std::tanh (y3 * comp * 3 / juce::jmax (1.0, dr * .7)) * .9;
+            }
+            else
+            {
+                const double S = (G * G * G * s[0] + G * G * s[1] + G * s[2] + s[3]) * d, u = std::tanh ((xin - k * S) / (1 + k * G * G * G * G));
+                double vv = (u - s[0]) * G; const double y1 = vv + s[0]; s[0] = y1 + vv;
+                vv = (y1 - s[1]) * G; const double y2 = vv + s[1]; s[1] = y2 + vv;
+                vv = (y2 - s[2]) * G; const double y3 = vv + s[2]; s[2] = y3 + vv;
+                vv = (y3 - s[3]) * G; const double y4 = vv + s[3]; s[3] = y4 + vv;
+                y = y4 * comp / juce::jmax (1.0, dr * .8);
+            }
+            (c ? rr : l) = (float) (y * acc);
+        }
+    }
+
+    void flushChk (int n, double rate)
+    {
+        for (auto& t : tracks)
+        {
+            int keep = 0;
+            for (int k = 0; k < t.nChk; ++k) { if (t.chkAt[k] < sampleNow + n) chokeLast (t, t.chkAt[k], rate); else t.chkAt[keep++] = t.chkAt[k]; }
+            t.nChk = keep;
+        }
     }
 
     static void kill (Voice& v, juce::int64 at, float tau, double rate)
@@ -3127,6 +3342,13 @@ private:
             // shapers → filter → velocity tone → organic shelf
             if (r.drvK || r.foldK || r.crushBits) { l = shape (r, l); rr = shape (r, rr); }
             const double tPost = (double) (age + v.lat) / rate;   // what follows the shapers runs on the screen's clock (the shaper delay is on the sound only)
+            if (r.ldMode >= 0)
+            {
+                if (r.fStart > 0 && age + v.lat >= (juce::int64) (.002 * rate) && (age & 7) == 0) v.fcur += (r.fc - v.fcur) * (1.0 - std::pow (1.0 - v.fCoef, 8.0));
+                const double xc = (pmOn ? tk.pmCut[(size_t) i] : 0.f) + mdV (r, tPost, 3);
+                const double cents = r.ldDet + (lfC ? r.lfo[1].d * 3.0 * LT.value (r.lfo[1], tPost) * 1200.0 : 0.0) + xc;
+                ladder (v.ld, r.ldMode, r.ldRes, r.ldDrive, r.ldAcc, l, rr, v.fcur * std::exp2 (cents / 1200.0), rate, age);
+            }
             if (r.ftype)
             {
                 bool re = false;
@@ -3142,6 +3364,17 @@ private:
                 l = v.filt.run (0, l) * r.fComp; rr = v.filt.run (1, rr) * r.fComp;
             }
             if (r.vtone > 0) { l = v.vt.run (0, l); rr = v.vt.run (1, rr); }
+            for (int x = 0; x < r.nXf; ++x)   // stacked filters: their own envelope, no LFO
+            {
+                const auto& X = r.xf[x];
+                if (X.fStart > 0 && age + v.lat >= (juce::int64) (.002 * rate) && (age & 7) == 0)
+                {
+                    v.xfc[x] += (X.fc - v.xfc[x]) * (1.0 - std::pow (std::exp (-1.0 / (juce::jmax (.005f, X.fTau) * rate)), 8.0));
+                    if (X.type < 8) v.xbq[x].set (X.type, v.xfc[x], X.q, rate);
+                }
+                if (X.type >= 8) ladder (v.xld[x], X.type == 9 ? 1 : 0, X.res, X.drive, 1.f, l, rr, v.xfc[x], rate, age);
+                else { l = v.xbq[x].run (0, l) * X.comp; rr = v.xbq[x].run (1, rr) * X.comp; }
+            }
             if (r.dType >= 0 && r.dPost) { auto cv = [dcu] (float x) { return curveRead (dcu, x); }; l = dsh[1].run (l, cv) * r.dGain; rr = dsh[2].run (rr, cv) * r.dGain; }
             if (r.shelfDb != 0) { l = v.shelf.run (0, l); rr = v.shelf.run (1, rr); }
 
