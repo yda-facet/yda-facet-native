@@ -263,6 +263,7 @@ struct Biquad
         {
             b0 = type == 1 ? 1 : 0; b1 = b2 = a1 = a2 = 0; return;
         }
+        if (type == 7 && f >= sr * 0.5) { b0 = 1; b1 = b2 = a1 = a2 = 0; return; }   // allpass at Nyquist: a wire
         f = juce::jlimit (10.0, sr * 0.5 - 1.0, f);
         const double w0 = juce::MathConstants<double>::twoPi * f / sr, cw = std::cos (w0), sw = std::sin (w0);
         double B0, B1, B2, A0, A1, A2;
@@ -277,6 +278,11 @@ struct Biquad
         {
             const double alpha = sw / (2.0 * juce::jmax (1.0e-4, q));
             B0 = alpha; B1 = 0; B2 = -alpha; A0 = 1 + alpha; A1 = -2 * cw; A2 = 1 - alpha;
+        }
+        else if (type == 7)           // allpass, Q plain (the master filter's resting state: 20 kHz, Q 0.0001)
+        {
+            const double alpha = sw / (2.0 * juce::jmax (1.0e-6, q));
+            B0 = 1 - alpha; B1 = -2 * cw; B2 = 1 + alpha; A0 = 1 + alpha; A1 = -2 * cw; A2 = 1 - alpha;
         }
         else if (type == 5)           // low shelf (S = 1)
         {
@@ -512,44 +518,66 @@ private:
 // The browser's WaveShaper with oversample '2x' (Chromium's UpSampler / DownSampler: a 128-tap Blackman-windowed sinc for the
 // in-between samples, a 256-tap half-band filter on the way down; 128 samples of delay in all). Measured against the browser
 // with the SHRED curve at high drive: within 2e−5.
+// (v0.19.0: the same maths with the kernels reversed and the odd samples kept apart, so each filter is one contiguous dot
+// product the compiler can vectorise — about 4× faster; differences ~1e−7)
+struct OsK
+{
+    float up[128] {}, dn[128] {}, upR[128] {}, dnR[128] {};
+    OsK()
+    {
+        const double a = .16, a0 = .5 * (1 - a), a1 = .5, a2 = .5 * a, pi = juce::MathConstants<double>::pi;
+        for (int i = 0; i < 128; ++i)
+        {
+            const double sx = pi * (i - 64 + .5), sinc = sx == 0 ? 1.0 : std::sin (sx) / sx, x = (i + .5) / 128;
+            up[i] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
+        }
+        for (int i = 1; i < 256; i += 2)
+        {
+            const double sx = .5 * pi * (i - 128); double sinc = sx == 0 ? 1.0 : std::sin (sx) / sx; sinc *= .5; const double x = i / 256.0;
+            dn[(i - 1) / 2] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
+        }
+        for (int m = 0; m < 128; ++m) { upR[m] = up[127 - m]; dnR[m] = dn[127 - m]; }
+    }
+    static const OsK& get() { static OsK k; return k; }
+    static inline float dot128 (const float* a, const float* b)
+    {
+        float s[8] {};
+        for (int j = 0; j < 128; j += 8)
+            for (int k = 0; k < 8; ++k) s[k] += a[j + k] * b[j + k];
+        return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    }
+};
+// the up-sampler: each input sample → the even (the input, 64 samples late) and the odd (128-tap sinc) sample
+struct Up2
+{
+    float xb[256] {}; int xw = 0;
+    inline void run (float x, float& ev, float& od)
+    {
+        xb[xw] = x; xb[xw + 128] = x;
+        ev = xb[xw + 64];
+        od = OsK::dot128 (OsK::get().upR, xb + xw + 1);
+        xw = (xw + 1) & 127;
+    }
+};
+// the down-sampler: a pair (even, odd) of 2× samples → one sample: ½ × the even 64 pairs back + the half-band filter on the odd ones
+struct Dn2
+{
+    float ob[256] {}; int ow = 0; float eb[64] {}; int ew = 0;
+    inline float run (float a, float b)
+    {
+        const float y = .5f * eb[ew] + OsK::dot128 (OsK::get().dnR, ob + ow);
+        eb[ew] = a; ew = (ew + 1) & 63;
+        ob[ow] = b; ob[ow + 128] = b; ow = (ow + 1) & 127;
+        return y;
+    }
+};
 struct Os2xShaper
 {
-    float xb[256] {}; int xw = 0;        // input history (doubled so a window is contiguous)
-    float ub[1024] {}; int uw = 0;       // shaped 2× samples (doubled)
-    struct K
-    {
-        float up[128] {}, dn[128] {};
-        K()
-        {
-            const double a = .16, a0 = .5 * (1 - a), a1 = .5, a2 = .5 * a, pi = juce::MathConstants<double>::pi;
-            for (int i = 0; i < 128; ++i)
-            {
-                const double sx = pi * (i - 64 + .5), sinc = sx == 0 ? 1.0 : std::sin (sx) / sx, x = (i + .5) / 128;
-                up[i] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
-            }
-            for (int i = 1; i < 256; i += 2)
-            {
-                const double sx = .5 * pi * (i - 128); double sinc = sx == 0 ? 1.0 : std::sin (sx) / sx; sinc *= .5; const double x = i / 256.0;
-                dn[(i - 1) / 2] = (float) (sinc * (a0 - a1 * std::cos (2 * pi * x) + a2 * std::cos (4 * pi * x)));
-            }
-        }
-    };
-    static const K& k() { static K kk; return kk; }
+    Up2 u; Dn2 d;
     template <typename Curve> float run (float x, Curve&& curve)
     {
-        const auto& K0 = k();
-        xb[xw] = x; xb[xw + 128] = x;
-        const float* xs = xb + xw + 128;                 // xs[−j] = x[n − j]
-        const float ev = xs[-64];
-        float od = 0; for (int j = 0; j < 128; ++j) od += K0.up[j] * xs[-j];
-        xw = (xw + 1) & 127;
-        // u[2n] and u[2n+1], shaped
-        ub[uw] = curve (ev); ub[uw + 512] = ub[uw]; const int e = uw; uw = (uw + 1) & 511;
-        ub[uw] = curve (od); ub[uw + 512] = ub[uw]; uw = (uw + 1) & 511;
-        const float* us = ub + e + 512;                  // us[−m] = u[2n − m]
-        float y = .5f * us[-128];
-        for (int j = 0; j < 128; ++j) y += K0.dn[j] * us[-(2 * j + 1)];
-        return y;
+        float e, o; u.run (x, e, o);
+        return d.run (curve (e), curve (o));
     }
 };
 
@@ -586,7 +614,7 @@ struct FxProc
 struct FxSlotPlan { FxProc* proc = nullptr; int type = 0; bool on = false; float m = 0, tail = 0; float p[5] {}; ConvInst* ir = nullptr; int src[9] {}; int nSrc = 0; };
 struct FxBoardRt { float inG = 1; juce::int64 quiet = 0; bool asleep = false; };
 struct FxBoardPlan { int id = -1; FxBoardRt* rt = nullptr; int nSlots = 0; FxSlotPlan s[8]; int nBays = 0; int bay[4][9] {}; int bayN[4] {}; float bayG = 1; };
-struct FxPlan { bool on = true, kill = false; int nBoards = 0; FxBoardPlan b[8]; int gen = 0; };
+struct FxPlan { bool on = true, kill = false; int nBoards = 0; FxBoardPlan b[8]; int gen = 0; bool hasM = false; FxBoardPlan m; };   // m: the MASTER FX board (app 0.19.0)
 
 //==============================================================================
 class FxHost
@@ -723,6 +751,47 @@ public:
             clipW = (clipW + 1) & 255;
         }
         (void) anySend;
+    }
+
+    // audio thread, after render(): the MASTER FX board in place on the mix (IN = the mix after the master filter, OUT replaces it)
+    bool renderMaster (float* L, float* R, int n, juce::int64 now)
+    {
+        if (! actOk || ! act.hasM || R == nullptr || n > mb) return false;
+        auto& B = act.m;
+        float* iL = bufs[2].data(); float* iR = iL + mb;
+        std::copy_n (L, n, iL); std::copy_n (R, n, iR);
+        for (int si = 0; si < B.nSlots; ++si)
+        {
+            auto& P = B.s[si];
+            float* sL = bufs[3 + si].data(); float* sR = sL + mb;
+            std::fill_n (sL, n, 0.f); std::fill_n (sR, n, 0.f);
+            for (int q = 0; q < P.nSrc; ++q)
+            {
+                const int s = P.src[q];
+                const float* a = s < 0 ? iL : (s < si ? bufs[3 + s].data() : nullptr);
+                if (a == nullptr) continue;
+                juce::FloatVectorOperations::add (sL, a, n); juce::FloatVectorOperations::add (sR, a + mb, n);
+            }
+            runSlot (P, sL, sR, n, now);
+        }
+        std::fill_n (L, n, 0.f); std::fill_n (R, n, 0.f);
+        for (int o = 0; o < B.nBays; ++o)
+            for (int q = 0; q < B.bayN[o]; ++q)
+            {
+                const int s = B.bay[o][q];
+                const float* a = s < 0 ? iL : (s < B.nSlots ? bufs[3 + s].data() : nullptr);
+                if (a == nullptr) continue;
+                juce::FloatVectorOperations::addWithMultiply (L, a, B.bayG, n); juce::FloatVectorOperations::addWithMultiply (R, a + mb, B.bayG, n);
+            }
+        return true;
+    }
+
+    // the glue's room (sample id) on the message thread: built once like a REVERB room
+    ConvInst* masterRoom (int id, std::function<const SampleBuf* (int)> buf)
+    {
+        const std::lock_guard<std::mutex> bl (buildMx);
+        if (! getBuf) getBuf = std::move (buf);
+        return room (999, id, juce::Time::getMillisecondCounterHiRes());
     }
 
 private:
@@ -960,10 +1029,10 @@ private:
     // a new plan arrives on the audio thread: set the targets of every slot it names
     void apply (FxPlan& P, juce::int64 now)
     {
-        for (int bi = 0; bi < P.nBoards; ++bi)
-            for (int si = 0; si < P.b[bi].nSlots; ++si)
+        for (int bi = 0; bi < P.nBoards + (P.hasM ? 1 : 0); ++bi)
+            for (int si = 0; si < (bi < P.nBoards ? P.b[bi] : P.m).nSlots; ++si)
             {
-                auto& s = P.b[bi].s[si]; auto* f = s.proc; if (f == nullptr) continue;
+                auto& s = (bi < P.nBoards ? P.b[bi] : P.m).s[si]; auto* f = s.proc; if (f == nullptr) continue;
                 if (s.on)
                 {
                     f->inOn = true; f->tailEnd = -1; f->dryT = 1.f - s.m; f->wetT = s.m; f->wetTau = .02f;
@@ -1027,11 +1096,8 @@ private:
         FxPlan P; P.on = v.hasProperty ("on") ? (bool) v["on"] : true; P.kill = (bool) v["kill"];
         const double now = juce::Time::getMillisecondCounterHiRes();
         std::map<juce::String, bool> used;
-        if (auto* bs = v["b"].getArray())
-            for (auto& bv : *bs)
+        auto parseBoard = [&] (const juce::var& bv, FxBoardPlan& B)
             {
-                if (P.nBoards >= maxBoards) break;
-                auto& B = P.b[P.nBoards];
                 B.id = (int) bv["id"]; B.bayG = bv.hasProperty ("g") ? (float) (double) bv["g"] : 1.f;
                 auto& rt = boardsRt[B.id]; if (rt == nullptr) rt = std::make_unique<FxBoardRt>(); B.rt = rt.get();
                 if (auto* ss = bv["s"].getArray())
@@ -1060,11 +1126,18 @@ private:
                         if (auto* a = ov.getArray()) for (auto& x : *a) if (B.bayN[B.nBays] < 9) B.bay[B.nBays][B.bayN[B.nBays]++] = (int) x;
                         ++B.nBays;
                     }
+            };
+        if (auto* bs = v["b"].getArray())
+            for (auto& bv : *bs)
+            {
+                if (P.nBoards >= maxBoards) break;
+                parseBoard (bv, P.b[P.nBoards]);
                 ++P.nBoards;
             }
+        if (v["m"].isObject()) { parseBoard (v["m"], P.m); P.hasM = true; }
         // procs and rooms no longer named are kept for 10 s (the audio thread may still hold them until it takes this plan)
         for (auto it = procs.begin(); it != procs.end();) { if (! used.count (it->first) && now - it->second.seen > 10000) it = procs.erase (it); else ++it; }
-        for (auto it = rooms.begin(); it != rooms.end();) { if (now - it->second.seen > 10000 && ! roomUsed (P, it->second.c.get())) it = rooms.erase (it); else ++it; }
+        for (auto it = rooms.begin(); it != rooms.end();) { if (now - it->second.seen > 10000 && ! roomUsed (P, it->second.c.get()) && ! it->first.startsWith ("999:")) it = rooms.erase (it); else ++it; }   // 999: the glue room (held by the master)
         const juce::SpinLock::ScopedLockType sl (lock);
         P.gen = ++gen; next = P; dirty.store (true);
     }
@@ -1072,6 +1145,7 @@ private:
     static bool roomUsed (const FxPlan& P, const ConvInst* c)
     {
         for (int b = 0; b < P.nBoards; ++b) for (int s = 0; s < P.b[b].nSlots; ++s) if (P.b[b].s[s].ir == c) return true;
+        if (P.hasM) for (int s = 0; s < P.m.nSlots; ++s) if (P.m.s[s].ir == c) return true;
         return false;
     }
 
@@ -1454,9 +1528,9 @@ struct CompKernel
     }
 
     // one division's envelope (the kernel's outer loop)
-    void division (double sr, float th, float ra, float attack, float release, float post)
+    void division (double sr, float th, float ra, float attack, float release, float post, float kn = 6.f)
     {
-        const float k = curve (th, 6.f, ra);
+        const float k = curve (th, kn, ra);
         const float fullRangeGain = saturate (1, k);
         const float makeup = std::pow (1 / fullRangeGain, .6f);
         totalMul = post * makeup;   // dB post gain 0, effect blend 1
@@ -1492,14 +1566,14 @@ struct CompKernel
     }
 
     // th dB, ratio, attack s, release s, post (linear make-up after the node)
-    void process (float* L, float* R, int n, double sr, float th, float ra, float attack, float release, float post)
+    void process (float* L, float* R, int n, double sr, float th, float ra, float attack, float release, float post, float kn = 6.f)
     {
         const int pf = juce::jmin (kBuf - 1, (int) (.006 * sr));
         if (pf != preFrames) { preFrames = pf; std::memset (buf, 0, sizeof (buf)); rd = 0; wr = pf; }
-        const float k = curve (th, 6.f, ra);
+        const float k = curve (th, kn, ra);
         for (int i = 0; i < n; ++i)
         {
-            if (divPos == 0) division (sr, th, ra, attack, release, post);
+            if (divPos == 0) division (sr, th, ra, attack, release, post, kn);
             const float l = L[i], r = R[i];
             buf[0][wr] = l; buf[1][wr] = r;
             const float in = juce::jmax (std::abs (l), std::abs (r));
@@ -1575,6 +1649,265 @@ struct Track
 };
 
 struct DkHit { int track; double whenMs; float g, r; };
+
+//==============================================================================
+// MASTER (app 0.19.0, engine 16): the screen's master path for the app's tracks, node for node like the browser builds it:
+//   mix (tracks + SEND return) → SMP EQ (low shelf 150 · peak 1.2 k · high shelf 5 k) → master EQ → master filter (+ 2 more)
+//   → MASTER FX board → bus comp (dry / wet) → SMP level → GLUE (120 Hz split: highs through a slow compressor; tape curve
+//   2× oversampled; 18 Hz high-pass; small room) → DJ isolator + touch filters (only while the mixer shows) → MASTER level
+//   → 120 Hz split: highs through the master compressor → soft clipper (4× oversampled) → out
+// The screen sends the settings (facetNatMaster) when they change; levels and filters glide like its setTargetAtTime.
+
+// WaveShaper oversample '4x': up 2× → up 2× → curve → down 2× → down 2×
+struct Os4xShaper
+{
+    Up2 u1, u2; Dn2 d2, d1;
+    template <typename Curve> float run (float x, Curve&& curve)
+    {
+        float e, o, a0, a1, b0, b1;
+        u1.run (x, e, o);
+        u2.run (e, a0, a1); u2.run (o, b0, b1);
+        const float y0 = d2.run (curve (a0), curve (a1)), y1 = d2.run (curve (b0), curve (b1));
+        return d1.run (y0, y1);
+    }
+};
+
+struct MasterDesc
+{
+    static constexpr int maxPeq = 24;
+    float eq[3] {};                                         // SMP EQ dB
+    int nPeq = 0; int pt[maxPeq] {}; float pf[maxPeq] {}, pq[maxPeq] {}, pg[maxPeq] {}; float peqOut = 1;
+    int ft[3] { 7, 7, 7 }; float ff[3] { 20000, 20000, 20000 }, fq[3] { .0001f, .0001f, .0001f };   // master filter + 2
+    bool bcOn = false; float bcMix = 0, bcTh = -24, bcRa = 4, bcAt = .01f, bcRl = .2f, bcKn = 6, bcMk = 1;
+    float sg = .8f; bool glue = true; ConvInst* room = nullptr;
+    bool chain = false; float iso[3] { 1, 1, 1 };
+    float sf[19] { 20000, .7f, 20, .7f, 800, 6, 0, 600, 0, 1400, 0, 700, 0, 1200, 0, 0, 3200, 0, 1 };
+    float mg = 1; bool soft = true;
+};
+
+// a biquad whose frequency / Q / gain glide to their targets (recomputed every 32 samples, like a k-rate param would)
+struct GlideBq
+{
+    Biquad b; int type = -1; float f = 0, q = 0, g = 0; bool init = false;
+    void run (float* L, float* R, int n, int ty, float tf, float tq, float tg, double sr, float tau)
+    {
+        const float k = (float) (1.0 - std::exp (-32.0 / (juce::jmax (1.0e-4, (double) tau) * sr)));
+        if (! init || ty != type) { type = ty; f = tf; q = tq; g = tg; init = true; b.set (type, f, q, sr, g); }
+        for (int i0 = 0; i0 < n; i0 += 32)
+        {
+            const int e = juce::jmin (n, i0 + 32);
+            if (f != tf || q != tq || g != tg)
+            {
+                f += (tf - f) * k; q += (tq - q) * k; g += (tg - g) * k;
+                if (std::abs (f - tf) < 1.0e-3f * tf) f = tf;
+                if (std::abs (q - tq) < 1.0e-5f) q = tq;
+                if (std::abs (g - tg) < 1.0e-4f) g = tg;
+                b.set (type, f, q, sr, g);
+            }
+            for (int i = i0; i < e; ++i) { L[i] = b.run (0, L[i]); R[i] = b.run (1, R[i]); }
+        }
+    }
+};
+
+struct MasterBus
+{
+    MasterDesc T;   // targets (audio thread copy)
+    GlideBq eqB[3], peqB[MasterDesc::maxPeq], flt[3], sf[9];
+    int peqSig = -1;
+    float peqOut = 1, bcD = 1, bcW = 0, sg = .8f, isoIn = 0, byp = 1, isoG[3] { 1, 1, 1 }, mg = 1, rg = .07f, sfG = 1;
+    bool first = true;
+    CompKernel bc, glueK, mK;
+    Biquad gLo[2], gHi[2], gHp, mLo[2], mHi[2], iso[8];
+    Os2xShaper gOs[2]; Os4xShaper cOs[2];
+    std::vector<float> b0, b1, b2, b3, b4, b5, rgBuf;
+    std::atomic<float> peak { 0 }, gr { 0 };
+    double rate = 0; juce::int64 quietOut = 0;
+
+    static float curveAt (const float* c, int N, float x)
+    {
+        const float v = (x + 1.f) * .5f * (float) (N - 1);
+        if (v <= 0) return c[0];
+        if (v >= (float) (N - 1)) return c[N - 1];
+        const int k = (int) v; return c[k] + (c[k + 1] - c[k]) * (v - (float) k);
+    }
+    static const float* glueCurve() { static const std::vector<float> c = [] { std::vector<float> v (2048); for (int j = 0; j < 2048; ++j) { const double x = (j / 1023.5 - 1) * 3; v[(size_t) j] = (float) (std::tanh (.8 * x + .04 * x * x) / .8 / 3); } return v; }(); return c.data(); }
+    static const float* clipCurve() { static const std::vector<float> c = [] { const int n = 4096; std::vector<float> v ((size_t) n); for (int j = 0; j < n; ++j) { const double x = (j / (double) (n - 1) * 2 - 1) * 2, a = std::abs (x); v[(size_t) j] = (float) std::copysign (a <= .75 ? a : .75 + .2 * std::tanh ((a - .75) / .2), x); } return v; }(); return c.data(); }
+
+    void prepare (double sr, int maxN)
+    {
+        rate = sr;
+        for (auto* v : { &b0, &b1, &b2, &b3, &b4, &b5, &rgBuf }) v->assign ((size_t) maxN, 0.f);
+        const double Q = juce::MathConstants<double>::sqrt2 * .5;
+        for (int c = 0; c < 2; ++c) { gLo[c].set (1, 120, Q, sr); gHi[c].set (2, 120, Q, sr); mLo[c].set (1, 120, Q, sr); mHi[c].set (2, 120, Q, sr); }
+        gHp.set (2, 18, 1.0, sr);
+        for (int k = 0; k < 2; ++k) { iso[k].set (1, 300, .707, sr); iso[2 + k].set (2, 300, .707, sr); iso[4 + k].set (1, 3000, .707, sr); iso[6 + k].set (2, 3000, .707, sr); }
+    }
+
+    static MasterDesc parse (const juce::var& v, FxHost& fx, std::function<const SampleBuf* (int)> getBuf)
+    {
+        MasterDesc d;
+        auto F = [] (const juce::var& a, int k, float df) { return a.isArray() && k < a.size() ? (float) (double) a[k] : df; };
+        for (int k = 0; k < 3; ++k) d.eq[k] = F (v["eq"], k, 0);
+        if (v["peq"].isObject())
+        {
+            if (auto* b = v["peq"]["b"].getArray())
+                for (auto& x : *b) { if (d.nPeq >= MasterDesc::maxPeq) break; d.pt[d.nPeq] = (int) F (x, 0, 6); d.pf[d.nPeq] = F (x, 1, 1000); d.pq[d.nPeq] = F (x, 2, 1); d.pg[d.nPeq] = F (x, 3, 0); ++d.nPeq; }
+            d.peqOut = (float) (double) v["peq"]["out"];
+        }
+        if (auto* fl = v["flt"].getArray())
+            for (int k = 0; k < juce::jmin (3, fl->size()); ++k) { d.ft[k] = (int) F ((*fl)[k], 0, 7); d.ff[k] = F ((*fl)[k], 1, 20000); d.fq[k] = F ((*fl)[k], 2, .0001f); }
+        const auto& b = v["bc"];
+        d.bcOn = F (b, 0, 0) != 0; d.bcMix = F (b, 1, 0); d.bcTh = F (b, 2, -24); d.bcRa = F (b, 3, 4); d.bcAt = F (b, 4, .01f); d.bcRl = F (b, 5, .2f); d.bcKn = F (b, 6, 6); d.bcMk = F (b, 7, 1);
+        d.sg = v.hasProperty ("sg") ? (float) (double) v["sg"] : .8f;
+        d.glue = F (v["glue"], 0, 1) != 0;
+        if (const int id = (int) F (v["glue"], 1, 0); id > 0) d.room = fx.masterRoom (id, getBuf);
+        d.chain = F (v["iso"], 0, 0) != 0; for (int k = 0; k < 3; ++k) d.iso[k] = F (v["iso"], k + 1, 1);
+        if (auto* sf = v["sf"].getArray()) for (int k = 0; k < juce::jmin (19, sf->size()); ++k) d.sf[k] = (float) (double) (*sf)[k];
+        d.mg = v.hasProperty ("mg") ? (float) (double) v["mg"] : 1.f;
+        d.soft = v.hasProperty ("soft") ? (bool) v["soft"] : true;
+        return d;
+    }
+
+    static void gainRamp (float* L, float* R, int n, float& g, float t, float k)
+    {
+        if (g == t) { if (g != 1.f) { juce::FloatVectorOperations::multiply (L, g, n); juce::FloatVectorOperations::multiply (R, g, n); } return; }
+        for (int i = 0; i < n; ++i) { g += (t - g) * k; L[i] *= g; R[i] *= g; }
+        if (std::abs (g - t) < 1.0e-6f) g = t;
+    }
+    float kf (double tau) const { return (float) (1.0 - std::exp (-1.0 / (juce::jmax (1.0e-4, tau) * rate))); }
+
+    void process (float* L, float* R, int n, FxHost& fx, juce::int64 now)
+    {
+        if ((int) b0.size() < n) return;
+        const double sr = rate;
+        auto& D = T;
+        // nothing coming in and nothing left ringing for 2 s: the master sleeps (silence out) until sound comes again
+        {
+            float inPk = 0;
+            for (int i = 0; i < n; ++i) inPk = juce::jmax (inPk, std::abs (L[i]), std::abs (R[i]));
+            if (inPk < 1.0e-7f && quietOut > (juce::int64) (2 * sr) && ! first) { std::fill_n (L, n, 0.f); std::fill_n (R, n, 0.f); quietOut += n; return; }
+        }
+        if (first) { peqOut = D.peqOut; bcD = D.bcOn ? 1 - D.bcMix : 1; bcW = D.bcOn ? D.bcMix : 0; sg = D.sg; isoIn = D.chain ? 1.f : 0.f; byp = 1 - isoIn; for (int k = 0; k < 3; ++k) isoG[k] = D.iso[k]; mg = D.mg; sfG = D.sf[18]; first = false; }
+        // SMP EQ
+        if (D.eq[0] != 0 || D.eq[1] != 0 || D.eq[2] != 0 || eqB[0].g != 0 || eqB[1].g != 0 || eqB[2].g != 0)
+        {
+            eqB[0].run (L, R, n, 5, 150, .707f, D.eq[0], sr, .012f);
+            eqB[1].run (L, R, n, 6, 1200, .7f, D.eq[1], sr, .012f);
+            eqB[2].run (L, R, n, 4, 5000, .707f, D.eq[2], sr, .012f);
+        }
+        // master EQ
+        {
+            int sig = D.nPeq; for (int k = 0; k < D.nPeq; ++k) sig = sig * 7 + D.pt[k];
+            if (sig != peqSig) { peqSig = sig; for (auto& b : peqB) b = GlideBq(); }
+            for (int k = 0; k < D.nPeq; ++k) peqB[k].run (L, R, n, D.pt[k], D.pf[k], D.pq[k], D.pg[k], sr, .02f);
+            gainRamp (L, R, n, peqOut, D.nPeq > 0 ? D.peqOut : 1.f, kf (.02));
+        }
+        // master filter + the two extra filters (allpass at rest)
+        for (int k = 0; k < 3; ++k) flt[k].run (L, R, n, D.ft[k], D.ff[k], D.fq[k], 0, sr, .02f);
+        // MASTER FX
+        fx.renderMaster (L, R, n, now);
+        // bus comp: dry ×(1−MIX) + compressor × make-up × MIX
+        {
+            const float dT = D.bcOn ? 1 - D.bcMix : 1.f, wT = D.bcOn ? D.bcMix : 0.f, k = kf (.03);
+            if (wT > 0 || bcW > 1.0e-6f)
+            {
+                float* wl = b0.data(); float* wr = b1.data();
+                std::copy_n (L, n, wl); std::copy_n (R, n, wr);
+                bc.process (wl, wr, n, sr, D.bcTh, D.bcRa, D.bcAt, D.bcRl, D.bcMk, D.bcKn);
+                for (int i = 0; i < n; ++i) { bcD += (dT - bcD) * k; bcW += (wT - bcW) * k; L[i] = L[i] * bcD + wl[i] * bcW; R[i] = R[i] * bcD + wr[i] * bcW; }
+                gr.store (juce::jmax (0.f, -20.f * std::log10 (juce::jmax (1.0e-6f, std::sin (juce::MathConstants<float>::halfPi * bc.compressorGain)))));
+            }
+            else { gainRamp (L, R, n, bcD, dT, k); bcW = 0; gr.store (0); }
+        }
+        // SMP level
+        gainRamp (L, R, n, sg, D.sg, kf (.012));
+        // GLUE
+        {
+            float* lL = b0.data(); float* lR = b1.data(); float* hL = b2.data(); float* hR = b3.data();
+            for (int i = 0; i < n; ++i)
+            {
+                lL[i] = gLo[1].run (0, gLo[0].run (0, L[i])); lR[i] = gLo[1].run (1, gLo[0].run (1, R[i]));
+                hL[i] = gHi[1].run (0, gHi[0].run (0, L[i])); hR[i] = gHi[1].run (1, gHi[0].run (1, R[i]));
+            }
+            glueK.process (hL, hR, n, sr, D.glue ? -20.f : 0.f, D.glue ? 2.2f : 1.f, .012f, .16f, 1.f, 10.f);
+            // room: from the glue's input
+            float* oL = b4.data(); float* oR = b5.data();
+            std::fill_n (oL, n, 0.f); std::fill_n (oR, n, 0.f);
+            if (D.glue && D.room != nullptr)
+            {
+                std::fill_n (rgBuf.data(), n, .07f);
+                D.room->process (L, R, oL, oR, n, rgBuf.data());
+            }
+            const float* cu = glueCurve();
+            for (int i = 0; i < n; ++i)
+            {
+                float a = (lL[i] + hL[i]) * (1.f / 3), b = (lR[i] + hR[i]) * (1.f / 3);
+                if (D.glue) { a = gOs[0].run (a, [cu] (float v) { return curveAt (cu, 2048, v); }); b = gOs[1].run (b, [cu] (float v) { return curveAt (cu, 2048, v); }); }
+                L[i] = gHp.run (0, a * 3) + oL[i]; R[i] = gHp.run (1, b * 3) + oR[i];
+            }
+        }
+        // DJ isolator + touch filters (while the mixer shows) · bypass
+        {
+            const float tIn = D.chain ? 1.f : 0.f, k8 = kf (.008), kI = kf (.012);
+            if (tIn > 0 || isoIn > 1.0e-5f)
+            {
+                float* xL = b0.data(); float* xR = b1.data();   // the chain's input × isoG
+                float* sL = b2.data(); float* sR = b3.data();
+                for (int i = 0; i < n; ++i)
+                {
+                    isoIn += (tIn - isoIn) * k8; byp += ((1 - tIn) - byp) * k8;
+                    for (int k = 0; k < 3; ++k) isoG[k] += (D.iso[k] - isoG[k]) * kI;
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const float x = (c ? R : L)[i] * isoIn;
+                        const float lo = iso[1].run (c, iso[0].run (c, x));
+                        const float mi = iso[5].run (c, iso[4].run (c, iso[3].run (c, iso[2].run (c, x))));
+                        const float hi = iso[7].run (c, iso[6].run (c, x));
+                        (c ? sR : sL)[i] = lo * isoG[0] + mi * isoG[1] + hi * isoG[2];
+                        (c ? xR : xL)[i] = (c ? R : L)[i] * byp;
+                    }
+                }
+                // the touch filters (the hidden glass): LP, HP, WAH peak, 2 notches, 2 vowel peaks, 2 shelves, level
+                const float* F = D.sf;
+                sf[0].run (sL, sR, n, 1, F[0], F[1], 0, sr, .03f);
+                sf[1].run (sL, sR, n, 2, F[2], F[3], 0, sr, .03f);
+                sf[2].run (sL, sR, n, 6, F[4], F[5], F[6], sr, .03f);
+                sf[3].run (sL, sR, n, 6, F[7], 8, F[8], sr, .03f);
+                sf[4].run (sL, sR, n, 6, F[9], 8, F[10], sr, .03f);
+                sf[5].run (sL, sR, n, 6, F[11], 6, F[12], sr, .03f);
+                sf[6].run (sL, sR, n, 6, F[13], 6, F[14], sr, .03f);
+                sf[7].run (sL, sR, n, 5, 320, .7f, F[15], sr, .03f);
+                sf[8].run (sL, sR, n, 4, F[16], .7f, F[17], sr, .03f);
+                gainRamp (sL, sR, n, sfG, F[18], kf (.03));
+                for (int i = 0; i < n; ++i) { L[i] = sL[i] + xL[i]; R[i] = sR[i] + xR[i]; }
+                if (tIn == 0 && isoIn < 1.0e-5f) { isoIn = 0; byp = 1; }
+            }
+        }
+        // MASTER level → 120 Hz split: highs through the master compressor → clipper
+        gainRamp (L, R, n, mg, D.mg, kf (.012));
+        {
+            float* lL = b0.data(); float* lR = b1.data(); float* hL = b2.data(); float* hR = b3.data();
+            for (int i = 0; i < n; ++i)
+            {
+                lL[i] = mLo[1].run (0, mLo[0].run (0, L[i])); lR[i] = mLo[1].run (1, mLo[0].run (1, R[i]));
+                hL[i] = mHi[1].run (0, mHi[0].run (0, L[i])); hR[i] = mHi[1].run (1, mHi[0].run (1, R[i]));
+            }
+            if (D.soft) mK.process (hL, hR, n, sr, -6.f, 2.5f, .01f, .15f, 1.f, 8.f);
+            else        mK.process (hL, hR, n, sr, -4.f, 12.f, .002f, .12f, 1.f, 3.f);
+            const float* cc = clipCurve(); float pk = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                float a = lL[i] + hL[i], b = lR[i] + hR[i];
+                if (D.soft) { a = cOs[0].run (a * .5f, [cc] (float v) { return curveAt (cc, 4096, v); }); b = cOs[1].run (b * .5f, [cc] (float v) { return curveAt (cc, 4096, v); }); }
+                L[i] = a; R[i] = b; pk = juce::jmax (pk, std::abs (a), std::abs (b));
+            }
+            if (pk > peak.load (std::memory_order_relaxed)) peak.store (pk, std::memory_order_relaxed);
+            if (pk < 1.0e-6f) quietOut += n; else quietOut = 0;
+        }
+    }
+};
+
+
 
 //==============================================================================
 class NativeEngine final : public juce::AudioIODeviceCallback
@@ -1674,6 +2007,20 @@ public:
     }
 
     void setMaster (float g) { mGain.store (g); }
+
+    // facetNatMaster {eq:[lo, mid, hi dB], peq:{b:[[type, f, q, gainDb]…], out} | null, flt:[[type, f, q]×3], bc:[on, mix, th, ratio, attack s,
+    //   release s, knee, make-up], sg, glue:[on, room id], iso:[chain, lo, mid, hi], sf:[19 touch-filter values], mg, soft}
+    //   filter types: 1 LP (Q dB), 2 HP (Q dB), 3 BP, 4 high shelf, 5 low shelf, 6 peaking, 7 allpass
+    void setMasterDesc (const juce::var& v, std::function<const SampleBuf* (int)> getBuf)
+    {
+        const MasterDesc d = MasterBus::parse (v, fx, getBuf);
+        mVar = v; mBuf = getBuf;
+        { const juce::SpinLock::ScopedLockType sl (mLock); mNext = d; mDirty.store (true); }
+        mHave.store (true);
+    }
+    // the master meter (peak since the last call, linear) and the bus comp's gain reduction (dB)
+    float takeMasterPeak() { return mbus.peak.exchange (0.f); }
+    float masterGr() const { return mbus.gr.load(); }
 
     void setEq (int t, const InsertEq& e)
     {
@@ -1819,6 +2166,8 @@ private:
         for (auto& t : tracks) { if (t.bake) t.bake->done.store (true); if (t.bakeOut) t.bakeOut->done.store (true); t.bake = t.bakeOut = nullptr; }
         for (auto& t : tracks) { if (t.cx) t.cx->done.store (true); for (int k = 0; k < t.nFading; ++k) t.fading[k]->done.store (true); t.cx = nullptr; t.nFading = 0; t.nPend = 0; t.stripInit = false; t.dryNow = 1; }
         fx.prepare (rate, maxBlock * 2);
+        mbus.prepare (rate, maxBlock * 2); mbus.first = true; mbus.T.room = nullptr;
+        if (mVar.isObject() && mBuf) { const juce::var v = mVar; const auto b = mBuf; setMasterDesc (v, b); }   // the glue room again at this rate
         sampleNow = 0; clkBase = -1;
     }
 
@@ -1826,7 +2175,7 @@ private:
     void renderBlock (float* const* outs, int numOut, int n, double audibleMs)
     {
         const double rate = sr.load();
-        if (n > maxBlock) { for (auto& t : tracks) { t.out.setSize (2, n); t.snd.setSize (2, n); } maxBlock = n; fx.prepare (rate, n); }
+        if (n > maxBlock) { for (auto& t : tracks) { t.out.setSize (2, n); t.snd.setSize (2, n); } maxBlock = n; fx.prepare (rate, n); mbus.prepare (rate, n); }
         const double off = haveClock.load() ? clockOff.load() : 0.0;
         // browser ms → engine sample
         auto toSample = [&] (double whenMs) -> juce::int64
@@ -1993,6 +2342,20 @@ private:
             if (R == nullptr && (int) scratchR.size() < n) scratchR.resize ((size_t) n);
             fx.render (sL, sR, sB, ns, L, R != nullptr ? R : scratchR.data(), n, sampleNow);
             (void) fr;
+        }
+        if (mHave.load())   // v0.19.0 the screen's whole master path (facetNatMaster)
+        {
+            if (mDirty.load())
+            {
+                const juce::SpinLock::ScopedTryLockType sl (mLock);
+                if (sl.isLocked()) { mbus.T = mNext; mDirty.store (false); }
+            }
+            if (R == nullptr && (int) scratchR.size() < n) scratchR.resize ((size_t) n);
+            float* RR = R != nullptr ? R : scratchR.data();
+            if (R == nullptr) std::copy_n (L, n, RR);
+            mbus.process (L, RR, n, fx, sampleNow);
+            sampleNow += n;
+            return;
         }
         const float mg = mGain.load() / .8f;   // the screen's sample level (0.8 by default) — master() has the 0.8 in it
         for (int i = 0; i < n; ++i)
@@ -2607,6 +2970,8 @@ private:
     bool running = false;
     std::atomic<double> sr { 48000.0 }, latMs { 0.0 }, clockOff { 0.0 };
     std::atomic<float> mGain { .8f };
+    MasterBus mbus; juce::SpinLock mLock; MasterDesc mNext; std::atomic<bool> mDirty { false }, mHave { false };
+    juce::var mVar; std::function<const SampleBuf* (int)> mBuf;
     double clkBase = -1;   // smoothed app-clock time of sample 0 (removes the jitter of when the callback happens to run)
     std::atomic<bool> haveClock { false };
     std::atomic<int> nVoices { 0 }, late { 0 };
