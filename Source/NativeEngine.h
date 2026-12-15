@@ -1910,6 +1910,62 @@ struct MasterBus
 
 
 //==============================================================================
+// LIVE REC (app 0.20.0, engine 17): the app records its own master output while the screen's ● REC runs, from the very sample the
+// screen's recorder started on (the screen tells its start time; the last 1.3 s of output are kept so a late message still lines up).
+// Blocks of one second are made on the message thread ahead of the audio thread; the take goes back to the screen when REC stops.
+struct RecTake
+{
+    static constexpr int blockFrames = 48000, maxBlocks = 3600, histN = 65536;   // up to an hour
+    std::vector<std::unique_ptr<int16_t[]>> blocks = std::vector<std::unique_ptr<int16_t[]>> ((size_t) maxBlocks);
+    std::atomic<int> nAlloc { 0 }, dropped { 0 };
+    std::atomic<double> wantMs { -1 };
+    std::atomic<bool> wantStop { false }, active { false }, done { false };
+    std::atomic<juce::int64> frames { 0 };
+    juce::int64 startAt = -1; bool backfill = false;
+    std::vector<float> hist[2] = { std::vector<float> ((size_t) histN), std::vector<float> ((size_t) histN) };
+    static inline int16_t q (float x) { return (int16_t) (juce::jlimit (-1.f, 1.f, x) * 32767.f); }
+    // audio thread
+    inline void put (float l, float r)
+    {
+        const juce::int64 f = frames.load (std::memory_order_relaxed);
+        const int b = (int) (f / blockFrames);
+        if (b >= nAlloc.load (std::memory_order_acquire)) { dropped.fetch_add (1); return; }
+        int16_t* d = blocks[(size_t) b].get() + 2 * (f % blockFrames);
+        d[0] = q (l); d[1] = q (r);
+        frames.store (f + 1, std::memory_order_release);
+    }
+    void write (const float* L, const float* R, int n, juce::int64 now)
+    {
+        if (active.load())
+        {
+            if (backfill)
+            {
+                backfill = false;
+                for (juce::int64 a = startAt; a < now; ++a)
+                {
+                    if (a < now - histN) { put (0, 0); continue; }
+                    const int k = (int) (a & (histN - 1)); put (hist[0][(size_t) k], hist[1][(size_t) k]);
+                }
+            }
+            for (int i = 0; i < n; ++i) if (now + i >= startAt) put (L[i], R != nullptr ? R[i] : L[i]);
+            if (wantStop.exchange (false)) { active.store (false); done.store (true); }
+        }
+        else if (wantStop.exchange (false)) done.store (true);
+        for (int i = 0; i < n; ++i) { const int k = (int) ((now + i) & (histN - 1)); hist[0][(size_t) k] = L[i]; hist[1][(size_t) k] = R != nullptr ? R[i] : L[i]; }
+    }
+    // message thread
+    void ensure (int spare)
+    {
+        const int used = (int) (frames.load() / blockFrames) + 1;
+        while (nAlloc.load() < juce::jmin (maxBlocks, used + spare))
+        {
+            const int k = nAlloc.load();
+            if (blocks[(size_t) k] == nullptr) blocks[(size_t) k].reset (new int16_t[(size_t) (2 * blockFrames)]);
+            nAlloc.store (k + 1, std::memory_order_release);
+        }
+    }
+};
+
 class NativeEngine final : public juce::AudioIODeviceCallback
 {
 public:
@@ -2022,6 +2078,16 @@ public:
     float takeMasterPeak() { return mbus.peak.exchange (0.f); }
     float masterGr() const { return mbus.gr.load(); }
 
+    // LIVE REC: start at the screen recorder's first sample (browser ms), stop, and read the take back
+    void recStart (double whenMs) { if (rec.active.load()) return; rec.done.store (false); rec.frames.store (0); rec.dropped.store (0); rec.ensure (8); rec.wantMs.store (whenMs); }
+    void recStop() { rec.wantStop.store (true); }
+    void recTopUp() { if (rec.active.load()) rec.ensure (6); }
+    bool recDone() const { return rec.done.load(); }
+    juce::int64 recFrames() const { return rec.frames.load(); }
+    int recDropped() const { return rec.dropped.load(); }
+    const int16_t* recBlock (int k) const { return rec.blocks[(size_t) k].get(); }
+    void recClear() { rec.done.store (false); rec.frames.store (0); }
+
     void setEq (int t, const InsertEq& e)
     {
         if (t < 0 || t >= numTracks) return;
@@ -2118,7 +2184,7 @@ public:
     void setFx (const juce::var& v, std::function<const SampleBuf* (int)> getBuf) { fx.setPlan (v, std::move (getBuf)); }
 
     // Offline rendering for tests: pretend a device at `rate` and render `n` samples into `out` (stereo).
-    void renderOffline (double rate, int blockSize, int total, juce::AudioBuffer<float>& out)
+    void renderOffline (double rate, int blockSize, int total, juce::AudioBuffer<float>& out, std::function<void (int)> eachBlock = {})
     {
         prepare (rate, blockSize, 0);
         out.setSize (2, total);
@@ -2129,6 +2195,7 @@ public:
             const int n = juce::jmin (blockSize, total - pos);
             blk.clear();
             float* chans[2] = { blk.getWritePointer (0), blk.getWritePointer (1) };
+            if (eachBlock) eachBlock (pos);
             // offline: the "browser clock" is the sample clock itself (ms)
             renderBlock (chans, 2, n, (double) pos * 1000.0 / rate);
             for (int c = 0; c < 2; ++c) out.copyFrom (c, pos, blk, c, 0, n);
@@ -2183,6 +2250,7 @@ private:
             const double appMs = whenMs - off;
             return sampleNow + (juce::int64) std::llround ((appMs - audibleMs) * rate / 1000.0);
         };
+        if (const double w = rec.wantMs.exchange (-1); w >= 0) { rec.startAt = toSample (w); rec.frames.store (0); rec.backfill = rec.startAt < sampleNow; rec.active.store (true); }
 
         // new notes
         int s1, n1, s2, n2;
@@ -2354,6 +2422,7 @@ private:
             float* RR = R != nullptr ? R : scratchR.data();
             if (R == nullptr) std::copy_n (L, n, RR);
             mbus.process (L, RR, n, fx, sampleNow);
+            rec.write (L, R, n, sampleNow);
             sampleNow += n;
             return;
         }
@@ -2363,6 +2432,7 @@ private:
             L[i] = master (L[i] * mg);
             if (R) R[i] = master (R[i] * mg);
         }
+        rec.write (L, R, n, sampleNow);
         sampleNow += n;
     }
 
@@ -2970,6 +3040,7 @@ private:
     bool running = false;
     std::atomic<double> sr { 48000.0 }, latMs { 0.0 }, clockOff { 0.0 };
     std::atomic<float> mGain { .8f };
+    RecTake rec;
     MasterBus mbus; juce::SpinLock mLock; MasterDesc mNext; std::atomic<bool> mDirty { false }, mHave { false };
     juce::var mVar; std::function<const SampleBuf* (int)> mBuf;
     double clkBase = -1;   // smoothed app-clock time of sample 0 (removes the jitter of when the callback happens to run)
