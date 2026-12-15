@@ -12,7 +12,19 @@ int main (int argc, char** argv)
         const double rate = 48000; const int B = 128;
         facet::FxHost::browserStart = true;
         facet::FxHost fx; fx.prepare (rate, B);
-        fx.setPlan (js, [] (int) -> const facet::SampleBuf* { return nullptr; });
+        // {plan, buffers, free}: rooms come from buffers; "free" drops those samples right after the plan is built (like facetNatFree)
+        std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+        if (auto* bl = js["buffers"].getArray())
+            for (auto& b : *bl)
+            {
+                juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb);
+                const int ch = b["ch"], len = b["len"];
+                auto sb = std::make_unique<facet::SampleBuf>(); sb->sampleRate = b["sr"]; sb->data.setSize (ch, len);
+                for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
+                bufs[(int) b["id"]] = std::move (sb);
+            }
+        fx.setPlan (js.hasProperty ("plan") ? js["plan"] : js, [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
+        if (auto* fr = js["free"].getArray()) for (auto& x : *fr) bufs.erase ((int) x);
         juce::MemoryBlock in; juce::File (argv[3]).loadFileAsData (in);
         const float* x = static_cast<const float*> (in.getData()); const int N = (int) (in.getSize() / 8);
         std::vector<float> L ((size_t) B), R ((size_t) B), dl ((size_t) B), dr ((size_t) B); juce::MemoryOutputStream mo;
