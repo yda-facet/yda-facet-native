@@ -45,6 +45,8 @@ int main (int argc, char** argv)
             }
         if (auto* dks = js["dks"].getArray())
             for (auto& d : *dks) eng.pushDk ({ (int) d[0], (double) d[1], (float) (double) d[2], (float) (double) d[3] });
+        if (auto* rl = js["rel"].getArray())
+            for (auto& d : *rl) eng.pushRelease ({ (int) d[0], (double) d[1], (int) d[2] });
         for (auto& e : *js["voices"].getArray())
         {
             auto* a = e.getArray(); auto F = [a] (int k) { return (double) (*a)[k]; };
@@ -83,6 +85,7 @@ int main (int argc, char** argv)
                 int g = 72 + 2 * r.nOsc;
                 if ((int) a->size() >= g + 12) g += 12 + 2 * (int) F (g + 11);
                 if ((int) a->size() >= g + 6) { r.glR0 = (float) F (g); r.glT = F (g + 1); r.peC = (float) F (g + 2); r.peTau = juce::jmax (.001f, (float) F (g + 3)); r.peK = (float) F (g + 4); r.peT = juce::jmax (.01, F (g + 5)); }
+                if ((int) a->size() >= g + 7) r.nid = (int) F (g + 6);
             }
             if (r.buf || r.nOsc > 0 || r.subG > 0 || r.nzBuf) eng.push (r);
         }
