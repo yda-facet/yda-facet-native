@@ -66,6 +66,10 @@ struct Recipe
     const CustomWave* cw = nullptr; float fmR = 2, fmI = 0, fmTau = .1f;
     const SampleBuf* nzBuf = nullptr; double nzRate = 1, nzOff = 0; float nzG = 0;
     int dType = -1; float dDrv = 0, dGain = 1; bool dPost = false;
+    // PITCH (engine 13): GLIDE = the rate starts at glR0 × its own and moves there in a straight line over glT seconds (the browser's
+    // linearRamp; the sample reads it every 128 samples, the oscillators every sample); PITCH ENV = peC cents on top of the detune that fall
+    // away: peK = 0 an exponential (time constant peTau, after 1 ms), else a 48-point curve (1 − x)^peK over peT seconds
+    float glR0 = 1; double glT = 0; float peC = 0, peTau = .05f, peK = 0; double peT = 0;
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
     int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k
@@ -2273,6 +2277,19 @@ private:
     }
 
     static bool r_lfo (const Voice& v, int k) { return v.rc.lfo[k].d > 0; }
+    static double glide (const Recipe& r, double t) { return r.glT > 0 && r.glR0 != 1 && t < r.glT ? r.glR0 + (1.0 - r.glR0) * t / r.glT : 1.0; }
+    static double penv (const Recipe& r, double t)
+    {
+        if (r.peC == 0) return 0;
+        if (r.peK > 0)   // setValueCurveAtTime: 48 points, straight lines between them, then the last (0)
+        {
+            if (t >= r.peT) return 0;
+            const double x = t / r.peT * 47.0; const int k = (int) x; const double f = x - k;
+            const double a = std::pow (1.0 - k / 47.0, (double) r.peK), b = std::pow (1.0 - juce::jmin (47, k + 1) / 47.0, (double) r.peK);
+            return r.peC * (a + (b - a) * f);
+        }
+        return t < .001 ? r.peC : r.peC * std::exp (-(t - .001) / r.peTau);
+    }
 
     // StereoPanner (Web Audio spec); the pan is clamped to −1…1 like the browser's
     static void panGains (Voice& v, double pan)
@@ -2334,7 +2351,7 @@ private:
             if (i2 > last) i2 = v.lE > 0 ? juce::jlimit (0, last, (int) (v.pos + 1 - v.lD)) : last;
             l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
             rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
-            if ((r.kfmI > 0 || lfP) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
+            if ((r.kfmI > 0 || lfP || r.glT > 0 || r.peC != 0) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
             {
                 const double t = (double) (age == 0 ? 0 : age) / rate;
                 double cents = 0;
@@ -2344,7 +2361,7 @@ private:
                     cents += I * std::sin (juce::MathConstants<double>::twoPi * r.kfmHz * t);
                 }
                 if (lfP) cents += r.lfo[0].d * 1200.0 * LT.value (r.lfo[0], t);
-                v.fmMul = std::exp2 (cents / 1200.0);
+                v.fmMul = std::exp2 ((cents + penv (r, t)) / 1200.0) * glide (r, t);
             }
             v.pos += step * v.fmMul;
             if (v.lE > 0 && v.pos >= v.lE) v.pos -= v.lD;   // wrap, keeping the fraction
@@ -2370,17 +2387,18 @@ private:
                         v.drPhase += r.drHz / rate; v.drPhase -= std::floor (v.drPhase);
                     }
                     const double Ig = r.oscW == 8 ? (t < .001 ? r.fmI : r.fmI * (.12 + .88 * std::exp (-(t - .001) / r.fmTau))) : 0.0;
+                    const double pe = penv (r, t), gl = glide (r, t), hz = r.oscHz * gl;
                     for (int k = 0; k < juce::jmin (8, r.nOsc); ++k)
                     {
-                        const double dm = std::exp2 ((r.oDet[k] + dr + c) / 1200.0);
-                        double f = r.oscHz * dm;
+                        const double dm = std::exp2 ((r.oDet[k] + dr + c + pe) / 1200.0);   // PITCH ENV reaches the carriers' detune only
+                        double f = hz * dm;
                         if (r.oscW == 8)   // FM: the modulator's output (× index, in Hz) joins the carrier's frequency before its detune
                         {
-                            const double fm = r.oscHz * r.fmR * dm;
+                            const double fm = hz * r.fmR * std::exp2 ((r.oDet[k] + dr + c) / 1200.0);
                             int m1, m2; float mf; ChromeOsc::prep (std::abs (fm), rate, m1, m2, mf);
                             const float mo = CO.value (0, m1, m2, mf, v.mPhase[k]);
                             v.mPhase[k] += fm / rate; v.mPhase[k] -= std::floor (v.mPhase[k]);
-                            f = (r.oscHz + Ig * mo) * dm;
+                            f = (hz + Ig * mo) * dm;
                         }
                         int r1, r2; float fac; ChromeOsc::prep (std::abs (f), rate, r1, r2, fac);
                         o += r.oscW == 7 && r.cw != nullptr ? r.cw->value (r1, r2, fac, v.oPhase[k]) : CO.value (r.oscW == 8 ? 0 : r.oscW, r1, r2, fac, v.oPhase[k]);
@@ -2391,7 +2409,7 @@ private:
                 }
                 if (r.subG > 0)
                 {
-                    const double f = r.oscHz * .5 * std::exp2 (c / 1200.0);
+                    const double f = r.oscHz * glide (r, t) * .5 * std::exp2 (c / 1200.0);
                     int r1, r2; float fac; ChromeOsc::prep (f, rate, r1, r2, fac);
                     o += r.subG * CO.value (0, r1, r2, fac, v.subPhase);
                     v.subPhase += f / rate; v.subPhase -= std::floor (v.subPhase);
