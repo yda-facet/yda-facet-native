@@ -5,6 +5,43 @@
 
 int main (int argc, char** argv)
 {
+    // --master <desc.json> <in.f32 stereo interleaved> <out.f32>: the master path alone (app 0.19.0); desc.json {buffers, master, fx}
+    if (argc >= 5 && juce::String (argv[1]) == "--master")
+    {
+        auto js = juce::JSON::parse (juce::File (argv[2]));
+        std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+        if (auto* bl = js["buffers"].getArray())
+            for (auto& b : *bl)
+            {
+                juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb);
+                const int ch = b["ch"], len = b["len"];
+                auto sb = std::make_unique<facet::SampleBuf>(); sb->sampleRate = b["sr"]; sb->data.setSize (ch, len);
+                for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
+                bufs[(int) b["id"]] = std::move (sb);
+            }
+        auto gb = [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); };
+        const double rate = 48000; const int B = 128;
+        facet::FxHost fx; fx.prepare (rate, B);
+        if (js.hasProperty ("fx")) fx.setPlan (js["fx"], gb);
+        auto mb = std::make_unique<facet::MasterBus>(); mb->prepare (rate, B);
+        mb->T = facet::MasterBus::parse (js["master"], fx, gb);
+        juce::MemoryBlock in; juce::File (argv[3]).loadFileAsData (in);
+        const float* x = static_cast<const float*> (in.getData()); const int N = (int) (in.getSize() / 8);
+        std::vector<float> L ((size_t) B), R ((size_t) B); juce::MemoryOutputStream mo;
+        const float* none[1] = { nullptr }; int nb[1] = { -1 };
+        std::vector<float> dl ((size_t) B), dr ((size_t) B);
+        for (int p = 0; p < N; p += B)
+        {
+            const int n = juce::jmin (B, N - p);
+            for (int i = 0; i < n; ++i) { L[(size_t) i] = x[2 * (p + i)]; R[(size_t) i] = x[2 * (p + i) + 1]; }
+            std::fill_n (dl.data(), n, 0.f); std::fill_n (dr.data(), n, 0.f);
+            fx.render (none, none, nb, 0, dl.data(), dr.data(), n, p);   // takes the plan
+            mb->process (L.data(), R.data(), n, fx, p);
+            for (int i = 0; i < n; ++i) { mo.write (&L[(size_t) i], 4); mo.write (&R[(size_t) i], 4); }
+        }
+        juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
+        return 0;
+    }
     // --song <song.json> <out.f32> <seconds>: buffers + raw recipe arrays exactly as the screen sends them (the app's field order)
     if (argc >= 5 && juce::String (argv[1]) == "--song")
     {
