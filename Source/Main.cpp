@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.18.0 the XY PAD (pitch / mod wheels: BEND, VIB, FILTER, TREM) and recorded step MOD in the app (engine 15)
 // 0.17.0 KEY notes in the app: held notes are released by the key-up (facetNatRel) (engine 14)
 // 0.16.0 GLIDE and PITCH ENV in the app (engine 13)
 // 0.15.0 SYNTH 2 in the app: SUPER, NOISE, FM, DIRT (wave + shaper), RANDOM and USER (engine 12)
@@ -422,7 +423,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.17.0',engine:14,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.18.0',engine:15,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -511,7 +512,8 @@ static const char* userScript = R"JS(
 //   facetNatSample {id,i,n,ch,sr,len,data}  a sample in pieces (float32, channel after channel, base64) → facetNatHave {id}
 //   facetNatVoice {v:[[…]]}    finished notes (fixed field order, see onVoices)
 //   facetNatDuck {d:[[track, whenMs, depth]]}
-//   facetNatRel {r:[[track, whenMs, nid]]}  (KEY: a key-up releases note nid)
+//   facetNatRel {r:[[track, whenMs, nid]]}
+//   facetNatPm {p:[[track, whenMs, bend, vib, vibHz, vibTau, trem, cut]]}  (XY PAD bus)  (KEY: a key-up releases note nid)
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…]}  the SEND FX board(s) — see FxHost in NativeEngine.h
 //   facetNatBake {i, on, w, len}   bake a track's loop from the loop starting at w (len seconds) / back to live
@@ -585,7 +587,7 @@ public:
     //  drvK, drvGain, foldK, foldGain, crushBits, crushGain, ftype, fq, fc, fStart, fTau, fComp, vtone, shelfDb, chokeOld, chokeTau, cap,
     //  clkBuf, clkRate, clkGain, kfmHz, kfmI, kfmTau, dcv, dcvT, 4 × LFO [d, w, kind, Hz, phase], loopStart, loopEnd, fadeAt,
     //  nOsc, oscW, oscG, oscHz, drHz, drC, subG, sampleStop, nOsc × [detune, phase],
-    //  fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H, glR0, glT, peC, peTau, peK, peT, nid]
+    //  fmR, fmI, fmTau, nzBuf, nzRate, nzOff, nzG, dType, dDrv, dGain, dPost, H, re × H, im × H, glR0, glT, peC, peTau, peK, peT, nid, pm, mdT, mdD, mdHz]
     void onVoices (const juce::var& v)
     {
         if (engine == nullptr || ! engine->isRunning()) return;
@@ -639,14 +641,28 @@ public:
                     }
                 }
 
-                {   // PITCH: [glR0, glT, peC, peTau, peK, peT, nid] after the synth fields
+                {   // PITCH: [glR0, glT, peC, peTau, peK, peT, nid, pm, mdT, mdD, mdHz] after the synth fields
                     int g = 72 + 2 * r.nOsc;
                     if ((int) a->size() >= g + 12) g += 12 + 2 * (int) F (g + 11);
                     if ((int) a->size() >= g + 6) { r.glR0 = (float) F (g); r.glT = F (g + 1); r.peC = (float) F (g + 2); r.peTau = juce::jmax (.001f, (float) F (g + 3)); r.peK = (float) F (g + 4); r.peT = juce::jmax (.01, F (g + 5)); }
                     if ((int) a->size() >= g + 7) r.nid = (int) F (g + 6);   // KEY: the note's id
+                    if ((int) a->size() >= g + 11) { r.pm = F (g + 7) != 0; r.mdT = (int) F (g + 8); r.mdD = (float) F (g + 9); r.mdHz = (float) F (g + 10); }   // XY PAD / MOD
                 }
                 engine->push (r);
             }
+    }
+
+    // XY PAD: {p:[[track, whenMs, bend cents, vib cents, vib Hz, vib-rate time constant, trem depth, filter cents]]}
+    void onPm (const juce::var& v)
+    {
+        if (engine == nullptr) return;
+        if (auto* arr = v["p"].getArray())
+            for (auto& e : *arr)
+                if (auto* a = e.getArray(); a != nullptr && a->size() >= 8)
+                {
+                    auto F = [a] (int k) { return (float) (double) (*a)[k]; };
+                    engine->pushPm ({ (int) (*a)[0], (double) (*a)[1], F (2), F (3), F (4), F (5), F (6), F (7) });
+                }
     }
 
     // KEY: {r:[[track, whenMs, nid]]} — the key went up: release that note
@@ -805,6 +821,7 @@ public:
                      .withEventListener ("facetNatVoice",  [this] (juce::var v) { nat.onVoices (v); })
                      .withEventListener ("facetNatDuck",   [this] (juce::var v) { nat.onDucks (v); })
                      .withEventListener ("facetNatRel",    [this] (juce::var v) { nat.onRelease (v); })
+                     .withEventListener ("facetNatPm",     [this] (juce::var v) { nat.onPm (v); })
                      .withEventListener ("facetNatTracks", [this] (juce::var v) { nat.onTracks (v); })
                      .withEventListener ("facetNatPing",   [this] (juce::var v) { nat.onPing (v); })
                      .withEventListener ("facetNatEq",     [this] (juce::var v) { nat.onEq (v); })
