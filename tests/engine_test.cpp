@@ -23,6 +23,8 @@ int main (int argc, char** argv)
                 for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
                 bufs[(int) b["id"]] = std::move (sb);
             }
+        if (auto* cs = js["curves"].getDynamicObject())
+            for (auto& pr : cs->getProperties()) { std::vector<float> d; for (auto& x : *pr.value.getArray()) d.push_back ((float) (double) x); fx.setCurve (pr.name.toString(), std::move (d)); }
         fx.setPlan (js.hasProperty ("plan") ? js["plan"] : js, [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (auto* fr = js["free"].getArray()) for (auto& x : *fr) bufs.erase ((int) x);
         juce::MemoryBlock in; juce::File (argv[3]).loadFileAsData (in);
@@ -161,6 +163,18 @@ int main (int argc, char** argv)
                 if ((int) a->size() >= g + 6) { r.glR0 = (float) F (g); r.glT = F (g + 1); r.peC = (float) F (g + 2); r.peTau = juce::jmax (.001f, (float) F (g + 3)); r.peK = (float) F (g + 4); r.peT = juce::jmax (.01, F (g + 5)); }
                 if ((int) a->size() >= g + 7) r.nid = (int) F (g + 6);
                 if ((int) a->size() >= g + 11) { r.pm = F (g + 7) != 0; r.mdT = (int) F (g + 8); r.mdD = (float) F (g + 9); r.mdHz = (float) F (g + 10); }
+                if ((int) a->size() >= g + 12) r.chkMask = (juce::uint32) F (g + 11);   // CHOKE GROUP (0.23.0)
+                if ((int) a->size() >= g + 17) { r.ldMode = (int) F (g + 12); r.ldRes = (float) F (g + 13); r.ldDrive = (float) F (g + 14); r.ldDet = (float) F (g + 15); r.ldAcc = (float) F (g + 16); }   // ACID / LADDER
+                if ((int) a->size() >= g + 18)   // stacked filters: n, then [type, Hz, start Hz, tau, Q, level, res, drive] each
+                {
+                    const int nx = juce::jlimit (0, 4, (int) F (g + 17));
+                    for (int x = 0; x < nx && (int) a->size() >= g + 18 + 8 * (x + 1); ++x)
+                    {
+                        const int o = g + 18 + 8 * x; auto& X = r.xf[x];
+                        X.type = (int) F (o); X.fc = (float) F (o + 1); X.fStart = (float) F (o + 2); X.fTau = (float) F (o + 3); X.q = (float) F (o + 4); X.comp = (float) F (o + 5); X.res = (float) F (o + 6); X.drive = (float) F (o + 7);
+                        r.nXf = x + 1;
+                    }
+                }
             }
             if (r.buf || r.nOsc > 0 || r.subG > 0 || r.nzBuf) eng.push (r);
         }
