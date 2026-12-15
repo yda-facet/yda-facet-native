@@ -585,7 +585,7 @@ struct Os2xShaper
 // One effect in one slot of one board — its own state (delay lines, room, filter) and the slot's dry / wet levels.
 struct FxProc
 {
-    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6 };
+    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6, grain = 7, flanger = 8 };
     int type = none; double sr = 48000;
     // DRIVE / CRUSH: gain → 2× oversampled curve → low-pass → level;  SPRING: high-pass 180 → soft curve → the screen's tank → low-pass
     std::vector<float> curve; float curveKey = -1; Os2xShaper os[2]; float preG = 1, preGT = 1, outG = .6f, outGT = .6f; Biquad hp; bool shInit = false;
@@ -600,6 +600,13 @@ struct FxProc
     // FILTER
     int ft = 1; float fF = 20000, fFT = 20000, fQ = 4, fQT = 4, lfoC = 0, lfoCT = 0, lfoHz = .5f; double ph = 0;
     Biquad bq; bool bqInit = false;
+    // GRAIN (the screen's td-grain worklet): a 3 s ring, up to 40 grains (sine window, pan, slight pitch spread); FREEZE stops the writing
+    struct Grain { double p = 0; int i = 0, len = 0; float pan = 0, r = 1; };
+    std::vector<float> gb[2]; int gN = 0, gW = 0; Grain gr[40]; int nG = 0; juce::uint32 rng = 0x9e3779b9u;
+    float gSize = .5f, gSizeT = .5f, gDens = .5f, gDensT = .5f, gSpr = .4f, gSprT = .4f, gPos = 0, gPosT = 0; bool gFz = false, gInit = false;
+    inline float rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (float) ((rng >> 8) * (1.0 / 16777216.0)); }
+    // FLANGER: delay 5 ms ± (LFO × depth) with feedback, dry + delayed (in the browser's feedback cycle the delay is at least 128 samples)
+    std::vector<float> fl[2]; float flq[2][128] {}; int flQw = 0; int flN = 0, flW = 0; double flPh = 0; float flHz = .5f, flHzT = .5f, flD = 0, flDT = 0, flFb = 0, flFbT = 0; bool flInit = false;
 
     void init (int t, double rate)
     {
@@ -608,6 +615,8 @@ struct FxProc
         if (t == reverb) { pdN = (int) std::ceil (.5 * rate) + 4; for (auto& d : pd) d.assign ((size_t) pdN, 0.f); }
         if (t == drive || t == crush) curve.assign (2048, 0.f);
         if (t == spring) curve.assign (1024, 0.f);
+        if (t == grain) { gN = (int) (rate * 3); for (auto& b : gb) b.assign ((size_t) gN, 0.f); }
+        if (t == flanger) { flN = (int) std::ceil (.05 * rate) + 8; for (auto& b : fl) b.assign ((size_t) flN, 0.f); }
     }
 };
 
@@ -641,6 +650,7 @@ public:
 
     // facetNatFx {on, kill, b:[{id, g, s:[{k, t, on, m, tail, src:[…], p:[…], ir}], o:[[src…]…]}]}
     //   t: 1 DELAY p=[seconds, feedback, toneHz] · 2 REVERB p=[preDelaySec, toneHz] + ir (sample id) · 3 FILTER p=[1 LP | 2 HP, Hz, Q dB, LFO cents, LFO Hz] · 0 pass
+    //      4 DRIVE · 5 CRUSH · 6 SPRING (0.12.0) · 7 GRAIN p=[size, density, spray, freeze, position] · 8 FLANGER p=[LFO Hz, depth s, feedback] (0.21.0)
     //   src: −1 = the board's IN, j = the j-th slot of this list (slots come in signal order)
     void setPlan (const juce::var& v, std::function<const SampleBuf* (int)> buf)
     {
@@ -794,6 +804,8 @@ public:
         return room (999, id, juce::Time::getMillisecondCounterHiRes());
     }
 
+    static inline bool browserStart = false;   // tests: an effect starts from the browser's node defaults (as if just made) and eases to its knobs
+
 private:
     static float cf (double tau, double rate) { return (float) (1.0 - std::exp (-1.0 / (juce::jmax (1.0e-4, tau) * rate))); }
 
@@ -890,6 +902,8 @@ private:
             else if (f->type == FxProc::filter) runFilter (*f, xL, xR, wL, wR, n);
             else if (f->type == FxProc::drive || f->type == FxProc::crush) runShaper (*f, xL, xR, wL, wR, n);
             else if (f->type == FxProc::spring) runSpring (*f, xL, xR, wL, wR, n, now);
+            else if (f->type == FxProc::grain) runGrain (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::flanger) runFlanger (*f, xL, xR, wL, wR, n);
         }
         for (int i = 0; i < n; ++i)
         {
@@ -1005,6 +1019,75 @@ private:
         }
     }
 
+    // GRAIN: the worklet line for line (its parameters are read once per 128 samples; the screen eases them with setTargetAtTime(·, .04))
+    void runGrain (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const int N = f.gN;
+        const float kb = (float) (1.0 - std::exp (-128.0 / (.04 * rate)));
+        if (! f.gInit) { f.gSize = f.gSizeT; f.gDens = f.gDensT; f.gSpr = f.gSprT; f.gPos = f.gPosT; f.gInit = true; }
+        for (int i0 = 0; i0 < n; i0 += 128)
+        {
+            f.gSize += (f.gSizeT - f.gSize) * kb; f.gDens += (f.gDensT - f.gDens) * kb; f.gSpr += (f.gSprT - f.gSpr) * kb; f.gPos += (f.gPosT - f.gPos) * kb;
+            const float sz = f.gSize, dn = f.gDens, sp = f.gSpr;
+            const int gl = juce::jmax (256, (int) ((.02 + sz * .28) * rate));
+            const double prob = (2 + dn * 38) / rate;
+            const bool fz = f.gFz;
+            const int e = juce::jmin (n, i0 + 128);
+            for (int k = i0; k < e; ++k)
+            {
+                if (! fz) { f.gb[0][(size_t) f.gW] = xL[k]; f.gb[1][(size_t) f.gW] = xR[k]; f.gW = (f.gW + 1) % N; }
+                if (f.rnd() < prob && f.nG < 40)
+                {
+                    const double back = std::floor (gl * 1.02 + (fz ? f.gPos * (N - gl * 1.1 - rate * .25) + sp * .2 * rate * f.rnd() : (.03 + sp * 1.4) * rate * f.rnd()));
+                    auto& G = f.gr[f.nG++];
+                    G.p = std::fmod ((double) f.gW - back + (double) N * 4, (double) N); G.i = 0; G.len = gl;
+                    G.pan = (f.rnd() * 2 - 1) * sp; G.r = 1 + (f.rnd() * 2 - 1) * sp * .012f;
+                }
+                float a = 0, c = 0;
+                for (int j = f.nG - 1; j >= 0; --j)
+                {
+                    auto& G = f.gr[j];
+                    const float x = (float) G.i / (float) G.len, env = std::sin (juce::MathConstants<float>::pi * x);
+                    const double pos = G.p + G.i * (double) G.r; const double f0 = std::floor (pos);
+                    const int i0_ = (int) std::fmod (f0, (double) N), i1 = (i0_ + 1) % N; const float fr = (float) (pos - f0);
+                    a += (f.gb[0][(size_t) i0_] * (1 - fr) + f.gb[0][(size_t) i1] * fr) * env * (1 - G.pan * .6f);
+                    c += (f.gb[1][(size_t) i0_] * (1 - fr) + f.gb[1][(size_t) i1] * fr) * env * (1 + G.pan * .6f);
+                    if (++G.i >= G.len) { for (int q = j; q < f.nG - 1; ++q) f.gr[q] = f.gr[q + 1]; --f.nG; }
+                }
+                const float nm = 1.f / std::sqrt (1.f + f.nG * .45f);
+                yL[k] = a * nm; yR[k] = c * nm;
+            }
+        }
+    }
+
+    // FLANGER: the screen's DelayNode (linear read) in a feedback cycle, its delay 5 ms + sine LFO × depth (it may go under 128 samples:
+    // measured), the feedback re-entering one render block late like the browser's cycle
+    void runFlanger (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const float k04 = cf (.04, rate);
+        // (tests: .05 rad is where the browser's LFO ends up after its 440 Hz start, measured)
+        if (! f.flInit) { if (browserStart) { f.flHz = 440; f.flD = .0025f; f.flFb = .55f; f.flPh = .05; } else { f.flHz = f.flHzT; f.flD = f.flDT; f.flFb = f.flFbT; } f.flInit = true; }
+        const double maxD = .05 * rate; const int N = f.flN;
+        for (int i = 0; i < n; ++i)
+        {
+            f.flHz += (f.flHzT - f.flHz) * k04; f.flD += (f.flDT - f.flD) * k04; f.flFb += (f.flFbT - f.flFb) * k04;
+            const double dSec = .005 + std::sin (f.flPh) * f.flD;
+            f.flPh += juce::MathConstants<double>::twoPi * f.flHz / rate; if (f.flPh > juce::MathConstants<double>::twoPi) f.flPh -= juce::MathConstants<double>::twoPi;
+            const double D = juce::jlimit (0.0, maxD, dSec * rate);
+            double rp = (double) f.flW - D; while (rp < 0) rp += N;
+            const int i1 = (int) rp; const float fr = (float) (rp - i1); const int i2 = (i1 + 1) % N;
+            for (int c = 0; c < 2; ++c)
+            {
+                auto& b = f.fl[c];
+                b[(size_t) f.flW] = (c ? xR : xL)[i] + f.flq[c][f.flQw];   // the loop re-enters one browser render block (128 samples) late
+                const float y = b[(size_t) i1] * (1 - fr) + b[(size_t) i2] * fr;
+                f.flq[c][f.flQw] = f.flFb * y;
+                (c ? yR : yL)[i] = (c ? xR : xL)[i] + y;   // the effect's own output: dry + delayed
+            }
+            f.flW = (f.flW + 1) % N; f.flQw = (f.flQw + 1) & 127;
+        }
+    }
+
     void runFilter (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
     {
         const double rate = sr;
@@ -1082,6 +1165,15 @@ private:
                     if (f->type == FxProc::drive) { f->preGT = 1; f->outGT = s.p[2]; } else { f->preGT = s.p[2]; f->outGT = s.p[3]; }
                     if (! f->bqInit) { f->lpF = f->lpFT; f->preG = f->preGT; f->outG = f->outGT; }
                 }
+                else if (f->type == FxProc::grain)   // p = [size, density, spray, freeze, freeze position]
+                {
+                    const bool fz = s.p[3] > .5f; if (fz && ! f->gFz) f->gPos = s.p[4];   // the screen jumps the position when FREEZE starts
+                    f->gSizeT = s.p[0]; f->gDensT = s.p[1]; f->gSprT = s.p[2]; f->gFz = fz; f->gPosT = s.p[4];
+                }
+                else if (f->type == FxProc::flanger)   // p = [LFO Hz, depth s, feedback]
+                {
+                    f->flHzT = s.p[0]; f->flDT = s.p[1]; f->flFbT = s.p[2];
+                }
                 else if (f->type == FxProc::filter)
                 {
                     f->ft = (int) s.p[0] == 2 ? 2 : 1; f->fFT = s.p[1]; f->fQT = s.p[2]; f->lfoCT = s.p[3]; f->lfoHz = s.p[4];
@@ -1108,7 +1200,7 @@ private:
                         S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
                         if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
                         if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 9) S.src[S.nSrc++] = (int) x;
-                        if (S.type >= 1 && S.type <= 6)
+                        if (S.type >= 1 && S.type <= 8)
                         {
                             const juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
                             auto& pp = procs[key];
