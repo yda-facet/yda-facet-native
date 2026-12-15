@@ -130,7 +130,25 @@ int main (int argc, char** argv)
             if (r.buf || r.nOsc > 0 || r.subG > 0 || r.nzBuf) eng.push (r);
         }
         juce::AudioBuffer<float> out; const double rate = 48000;
-        eng.renderOffline (rate, 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out);
+        // "rec": [startMs, askAtMs, stopAtMs] — LIVE REC: the start arrives at askAtMs (late, like a real message), the take goes to <out>.rec
+        const bool doRec = js["rec"].isArray();
+        const double rS = doRec ? (double) js["rec"][0] : 0, rA = doRec ? (double) js["rec"][1] : 0, rE = doRec ? (double) js["rec"][2] : 0;
+        bool asked = false, stopped = false;
+        eng.renderOffline (rate, 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out, [&] (int pos)
+        {
+            if (! doRec) return;
+            const double ms = pos * 1000.0 / rate;
+            if (! asked && ms >= rA) { eng.recStart (rS); asked = true; }
+            if (asked && ! stopped && ms >= rE) { eng.recStop(); stopped = true; }
+            eng.recTopUp();
+        });
+        if (doRec)
+        {
+            juce::MemoryOutputStream ro; const auto F = eng.recFrames();
+            for (juce::int64 f = 0; f < F; ++f) { const int16_t* d = eng.recBlock ((int) (f / facet::RecTake::blockFrames)) + 2 * (f % facet::RecTake::blockFrames); ro.write (d, 4); }
+            juce::File (juce::String (argv[3]) + ".rec").replaceWithData (ro.getData(), ro.getDataSize());
+            std::cout << "rec frames " << F << " done " << eng.recDone() << " dropped " << eng.recDropped() << std::endl;
+        }
         juce::MemoryOutputStream mo;
         for (int k = 0; k < out.getNumSamples(); ++k) for (int c = 0; c < 2; ++c) { float x = out.getSample (c, k); mo.write (&x, 4); }
         juce::File (argv[3]).replaceWithData (mo.getData(), mo.getDataSize());
