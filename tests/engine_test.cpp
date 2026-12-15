@@ -5,6 +5,29 @@
 
 int main (int argc, char** argv)
 {
+    // --fxm <plan.json> <in.f32> <out.f32>: one board (the MASTER FX board) alone on the input, effects starting like freshly made browser nodes
+    if (argc >= 5 && juce::String (argv[1]) == "--fxm")
+    {
+        auto js = juce::JSON::parse (juce::File (argv[2]));
+        const double rate = 48000; const int B = 128;
+        facet::FxHost::browserStart = true;
+        facet::FxHost fx; fx.prepare (rate, B);
+        fx.setPlan (js, [] (int) -> const facet::SampleBuf* { return nullptr; });
+        juce::MemoryBlock in; juce::File (argv[3]).loadFileAsData (in);
+        const float* x = static_cast<const float*> (in.getData()); const int N = (int) (in.getSize() / 8);
+        std::vector<float> L ((size_t) B), R ((size_t) B), dl ((size_t) B), dr ((size_t) B); juce::MemoryOutputStream mo;
+        const float* none[1] = { nullptr }; int nb[1] = { -1 };
+        for (int p = 0; p < N; p += B)
+        {
+            const int n = juce::jmin (B, N - p);
+            for (int i = 0; i < n; ++i) { L[(size_t) i] = x[2 * (p + i)]; R[(size_t) i] = x[2 * (p + i) + 1]; }
+            fx.render (none, none, nb, 0, dl.data(), dr.data(), n, p);
+            fx.renderMaster (L.data(), R.data(), n, p);
+            for (int i = 0; i < n; ++i) { mo.write (&L[(size_t) i], 4); mo.write (&R[(size_t) i], 4); }
+        }
+        juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
+        return 0;
+    }
     // --master <desc.json> <in.f32 stereo interleaved> <out.f32>: the master path alone (app 0.19.0); desc.json {buffers, master, fx}
     if (argc >= 5 && juce::String (argv[1]) == "--master")
     {
