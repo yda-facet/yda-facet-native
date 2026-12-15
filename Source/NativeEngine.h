@@ -582,10 +582,127 @@ struct Os2xShaper
 };
 
 //==============================================================================
+// The browser's DynamicsCompressorNode (the Web Audio "dynamics compressor kernel"): 6 ms look-ahead, a static curve with a
+// soft knee (k found by bisection), a detector with fast saturation release, attack / adaptive release computed every 32
+// samples, a sine warp of the gain and the automatic make-up gain (full range gain ^ −0.6). Stereo shares one detector.
+struct CompKernel
+{
+    static constexpr int kDiv = 32, kBuf = 1024, kMask = kBuf - 1;
+    float buf[2][kBuf] {};
+    int rd = 0, wr = 0, preFrames = -1, divPos = 0;
+    float detectorAverage = 1, compressorGain = 1, maxAttackDiffDb = -1;   // at rest (the screen's compressor has been running in silence long before the first note)
+    // per-division values
+    float envelopeRate = 1, scaledDesired = 1, totalMul = 1, satReleaseFrames = 1;
+    // static curve
+    float dbThreshold = -1000, dbKnee = -1, ratio = -1, linearThreshold = 0, slope = 1, kneeThresholdDb = 0, kneeThreshold = 0, ykneeThresholdDb = 0, K = 1;
+
+    static float d2l (float db) { return std::pow (10.f, .05f * db); }
+    static float l2d (float x) { return 20.f * std::log10 (x); }
+    float kneeCurve (float x, float k) const { if (x < linearThreshold) return x; return linearThreshold + (1 - std::exp (-k * (x - linearThreshold))) / k; }
+    float saturate (float x, float k) const
+    {
+        if (x < kneeThreshold) return kneeCurve (x, k);
+        const float xDb = l2d (x), yDb = ykneeThresholdDb + slope * (xDb - kneeThresholdDb);
+        return d2l (yDb);
+    }
+    float slopeAt (float x, float k) const
+    {
+        if (x < linearThreshold) return 1;
+        const float x2 = x * 1.001f, xDb = l2d (x), x2Db = l2d (x2), yDb = l2d (kneeCurve (x, k)), y2Db = l2d (kneeCurve (x2, k));
+        return (y2Db - yDb) / (x2Db - xDb);
+    }
+    float kAtSlope (float desired) const
+    {
+        const float x = d2l (dbThreshold + dbKnee);
+        float minK = .1f, maxK = 10000, k = 5;
+        for (int i = 0; i < 15; ++i) { const float s = slopeAt (x, k); if (s < desired) maxK = k; else minK = k; k = std::sqrt (minK * maxK); }
+        return k;
+    }
+    float curve (float th, float kn, float ra)
+    {
+        if (th != dbThreshold || kn != dbKnee || ra != ratio)
+        {
+            dbThreshold = th; linearThreshold = d2l (th); dbKnee = kn; ratio = ra; slope = 1 / ra;
+            const float k = kAtSlope (1 / ra);
+            kneeThresholdDb = th + kn; kneeThreshold = d2l (kneeThresholdDb); ykneeThresholdDb = l2d (kneeCurve (kneeThreshold, k));
+            K = k;
+        }
+        return K;
+    }
+
+    // one division's envelope (the kernel's outer loop)
+    void division (double sr, float th, float ra, float attack, float release, float post, float kn = 6.f)
+    {
+        const float k = curve (th, kn, ra);
+        const float fullRangeGain = saturate (1, k);
+        const float makeup = std::pow (1 / fullRangeGain, .6f);
+        totalMul = post * makeup;   // dB post gain 0, effect blend 1
+        const float attackFrames = juce::jmax (.001f, attack) * (float) sr, releaseFrames = (float) sr * release;
+        satReleaseFrames = .0025f * (float) sr;
+        const float y1 = releaseFrames * .09f, y2 = releaseFrames * .16f, y3 = releaseFrames * .42f, y4 = releaseFrames * .98f;
+        const float kA = .9999999999999998f * y1 + 1.8432219684323923e-16f * y2 - 1.9373394351676423e-16f * y3 + 8.824516011816245e-18f * y4;
+        const float kB = -1.5788320352845888f * y1 + 2.3305837032074286f * y2 - .9141194204840429f * y3 + .1623677525612032f * y4;
+        const float kC = .5334142869106424f * y1 - 1.272736789213631f * y2 + .9258856042207512f * y3 - .18656310191776226f * y4;
+        const float kD = .08783463138207234f * y1 - .1694162967925622f * y2 + .08588057951595272f * y3 - .00429891410546283f * y4;
+        const float kE = -.042416883008123074f * y1 + .1115693827987602f * y2 - .09764676325265872f * y3 + .03218336823883186f * y4;
+        if (! std::isfinite (detectorAverage)) detectorAverage = 1;
+        const float desired = detectorAverage;
+        scaledDesired = std::asin (desired) / juce::MathConstants<float>::halfPi;
+        const bool releasing = scaledDesired > compressorGain;
+        float diffDb = l2d (compressorGain / scaledDesired);
+        if (releasing)
+        {
+            maxAttackDiffDb = -1;
+            if (! std::isfinite (diffDb)) diffDb = -1;
+            float x = juce::jlimit (-12.f, 0.f, diffDb); x = .25f * (x + 12);
+            const float x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
+            const float rf = kA + kB * x + kC * x2 + kD * x3 + kE * x4;
+            envelopeRate = d2l (5.f / rf);
+        }
+        else
+        {
+            if (! std::isfinite (diffDb)) diffDb = 1;
+            if (maxAttackDiffDb == -1 || maxAttackDiffDb < diffDb) maxAttackDiffDb = diffDb;
+            const float eff = juce::jmax (.5f, maxAttackDiffDb);
+            envelopeRate = 1 - std::pow (.25f / eff, 1 / attackFrames);
+        }
+    }
+
+    // th dB, ratio, attack s, release s, post (linear make-up after the node)
+    void process (float* L, float* R, int n, double sr, float th, float ra, float attack, float release, float post, float kn = 6.f)
+    {
+        const int pf = juce::jmin (kBuf - 1, (int) (.006 * sr));
+        if (pf != preFrames) { preFrames = pf; std::memset (buf, 0, sizeof (buf)); rd = 0; wr = pf; }
+        const float k = curve (th, kn, ra);
+        for (int i = 0; i < n; ++i)
+        {
+            if (divPos == 0) division (sr, th, ra, attack, release, post, kn);
+            const float l = L[i], r = R[i];
+            buf[0][wr] = l; buf[1][wr] = r;
+            const float in = juce::jmax (std::abs (l), std::abs (r));
+            const float shaped = saturate (in, k);
+            const float att = in <= .0001f ? 1.f : shaped / in;
+            float attDb = -l2d (att); attDb = juce::jmax (2.f, attDb);
+            const float satRate = d2l (attDb / satReleaseFrames) - 1;
+            const float rate = att > detectorAverage ? satRate : 1;
+            detectorAverage += (att - detectorAverage) * rate;
+            detectorAverage = juce::jmin (1.f, detectorAverage);
+            if (! std::isfinite (detectorAverage)) detectorAverage = 1;
+            if (envelopeRate < 1) compressorGain += (scaledDesired - compressorGain) * envelopeRate;
+            else { compressorGain *= envelopeRate; compressorGain = juce::jmin (1.f, compressorGain); }
+            const float g = std::sin (juce::MathConstants<float>::halfPi * compressorGain) * totalMul;
+            L[i] = buf[0][rd] * g; R[i] = buf[1][rd] * g;
+            rd = (rd + 1) & kMask; wr = (wr + 1) & kMask;
+            if (++divPos == kDiv) divPos = 0;
+        }
+    }
+};
+
+//==============================================================================
 // One effect in one slot of one board — its own state (delay lines, room, filter) and the slot's dry / wet levels.
 struct FxProc
 {
-    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6, grain = 7, flanger = 8 };
+    enum { none = 0, delay = 1, reverb = 2, filter = 3, drive = 4, crush = 5, spring = 6, grain = 7, flanger = 8, multi = 9, tremolo = 10, comp = 11 };
     int type = none; double sr = 48000;
     // DRIVE / CRUSH: gain → 2× oversampled curve → low-pass → level;  SPRING: high-pass 180 → soft curve → the screen's tank → low-pass
     std::vector<float> curve; float curveKey = -1; Os2xShaper os[2]; float preG = 1, preGT = 1, outG = .6f, outGT = .6f; Biquad hp; bool shInit = false;
@@ -607,6 +724,13 @@ struct FxProc
     inline float rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (float) ((rng >> 8) * (1.0 / 16777216.0)); }
     // FLANGER: delay 5 ms ± (LFO × depth) with feedback, dry + delayed (in the browser's feedback cycle the delay is at least 128 samples)
     std::vector<float> fl[2]; float flq[2][128] {}; int flQw = 0; int flN = 0, flW = 0; double flPh = 0; float flHz = .5f, flHzT = .5f, flD = 0, flDT = 0, flFb = 0, flFbT = 0; bool flInit = false;
+
+    // LPF / HPF / BPF: up to 4 cascaded biquads (the last one resonant), frequency and Q glide like setTargetAtTime(·, .02)
+    Biquad mb[4]; int mbMode = 1, mbN = 0; float mbF = 350, mbFT = 1000, mbQ[4] { 1, 1, 1, 1 }, mbQT[4] { 1, 1, 1, 1 }; bool mbInit = false;
+    // TREMOLO: level (1 − depth/2) + LFO × depth/2; the LFO is the browser's band-limited square / triangle / sine
+    double trPh = 0; float trHz = 440, trHzT = 2, trD = .5f, trDT = 0; int trW = 2; bool trInit = false;
+    // COMP: the browser's compressor (attack 5 ms, knee 6) and its make-up
+    CompKernel ck; float ckTh = -24, ckThT = -24, ckRa = 12, ckRaT = 12, ckRl = .25f, ckRlT = .25f, ckMk = 1, ckMkT = 1; bool ckInit = false;
 
     void init (int t, double rate)
     {
@@ -651,6 +775,7 @@ public:
     // facetNatFx {on, kill, b:[{id, g, s:[{k, t, on, m, tail, src:[…], p:[…], ir}], o:[[src…]…]}]}
     //   t: 1 DELAY p=[seconds, feedback, toneHz] · 2 REVERB p=[preDelaySec, toneHz] + ir (sample id) · 3 FILTER p=[1 LP | 2 HP, Hz, Q dB, LFO cents, LFO Hz] · 0 pass
     //      4 DRIVE · 5 CRUSH · 6 SPRING (0.12.0) · 7 GRAIN p=[size, density, spray, freeze, position] · 8 FLANGER p=[LFO Hz, depth s, feedback] (0.21.0)
+    //      9 LPF/HPF/BPF p=[mode, stages, Hz, Q last, Q others] · 10 TREMOLO p=[Hz, depth, wave] · 11 COMP p=[threshold, ratio, release s, make-up] (0.22.0)
     //   src: −1 = the board's IN, j = the j-th slot of this list (slots come in signal order)
     void setPlan (const juce::var& v, std::function<const SampleBuf* (int)> buf)
     {
@@ -904,6 +1029,9 @@ private:
             else if (f->type == FxProc::spring) runSpring (*f, xL, xR, wL, wR, n, now);
             else if (f->type == FxProc::grain) runGrain (*f, xL, xR, wL, wR, n);
             else if (f->type == FxProc::flanger) runFlanger (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::multi) runMulti (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::tremolo) runTremolo (*f, xL, xR, wL, wR, n);
+            else if (f->type == FxProc::comp) runComp (*f, xL, xR, wL, wR, n);
         }
         for (int i = 0; i < n; ++i)
         {
@@ -1088,6 +1216,49 @@ private:
         }
     }
 
+    void runMulti (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const float k02 = cf (.02, rate);
+        if (! f.mbInit) { if (browserStart) { f.mbF = 350; for (auto& q : f.mbQ) q = 1; } else { f.mbF = f.mbFT; for (int i = 0; i < 4; ++i) f.mbQ[i] = f.mbQT[i]; } f.mbInit = true; }
+        std::copy_n (xL, n, yL); std::copy_n (xR, n, yR);
+        for (int i = 0; i < n; ++i)
+        {
+            const float f0 = f.mbF; f.mbF += (f.mbFT - f.mbF) * k02;
+            for (int s2 = 0; s2 < f.mbN; ++s2)
+            {
+                const float q0 = f.mbQ[s2]; f.mbQ[s2] += (f.mbQT[s2] - f.mbQ[s2]) * k02;
+                if (i == 0 || f.mbF != f0 || f.mbQ[s2] != q0) f.mb[s2].set (f.mbMode, f.mbF, f.mbQ[s2], rate);
+                yL[i] = f.mb[s2].run (0, yL[i]); yR[i] = f.mb[s2].run (1, yR[i]);
+            }
+        }
+    }
+
+    void runTremolo (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const float k04 = cf (.04, rate);
+        if (! f.trInit) { if (browserStart) { f.trHz = 440; f.trD = 1; f.trPh = .05 / juce::MathConstants<double>::twoPi; } else { f.trHz = f.trHzT; f.trD = f.trDT; } f.trInit = true; }
+        const auto& O = ChromeOsc::get(); const int w = f.trW == 0 ? 2 : f.trW == 1 ? 1 : 0;
+        for (int i = 0; i < n; ++i)
+        {
+            f.trHz += (f.trHzT - f.trHz) * k04; f.trD += (f.trDT - f.trD) * k04;
+            int r1, r2; float fac; ChromeOsc::prep (f.trHz, rate, r1, r2, fac);
+            const float l = O.value (w, r1, r2, fac, f.trPh);
+            f.trPh += f.trHz / rate; f.trPh -= std::floor (f.trPh);
+            const float g = (1 - f.trD * .5f) + l * f.trD * .5f;
+            yL[i] = xL[i] * g; yR[i] = xR[i] * g;
+        }
+    }
+
+    void runComp (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
+    {
+        const double rate = sr; const float k04 = cf (.04, rate), kb = 1.f - std::pow (1.f - k04, (float) n);
+        if (! f.ckInit) { if (! browserStart) { f.ckTh = f.ckThT; f.ckRa = f.ckRaT; f.ckRl = f.ckRlT; f.ckMk = f.ckMkT; } f.ckInit = true; }
+        f.ckTh += (f.ckThT - f.ckTh) * kb; f.ckRa += (f.ckRaT - f.ckRa) * kb; f.ckRl += (f.ckRlT - f.ckRl) * kb;
+        std::copy_n (xL, n, yL); std::copy_n (xR, n, yR);
+        f.ck.process (yL, yR, n, rate, f.ckTh, f.ckRa, .005f, f.ckRl, 1.f, 6.f);
+        for (int i = 0; i < n; ++i) { f.ckMk += (f.ckMkT - f.ckMk) * k04; yL[i] *= f.ckMk; yR[i] *= f.ckMk; }
+    }
+
     void runFilter (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
     {
         const double rate = sr;
@@ -1174,6 +1345,20 @@ private:
                 {
                     f->flHzT = s.p[0]; f->flDT = s.p[1]; f->flFbT = s.p[2];
                 }
+                else if (f->type == FxProc::multi)   // p = [1 LP | 2 HP | 3 BP, stages, Hz, Q of the last stage, Q of the others]
+                {
+                    const int mode = (int) s.p[0], nn = juce::jlimit (1, 4, (int) s.p[1]);
+                    if (mode != f->mbMode || nn != f->mbN) { f->mbMode = mode; f->mbN = nn; }
+                    f->mbFT = s.p[2]; for (int k = 0; k < 4; ++k) f->mbQT[k] = k == nn - 1 ? s.p[3] : s.p[4];
+                }
+                else if (f->type == FxProc::tremolo)   // p = [LFO Hz, depth, 0 square | 1 triangle | 2 sine]
+                {
+                    f->trHzT = s.p[0]; f->trDT = s.p[1]; f->trW = (int) s.p[2];
+                }
+                else if (f->type == FxProc::comp)   // p = [threshold dB, ratio, release s, make-up]
+                {
+                    f->ckThT = s.p[0]; f->ckRaT = s.p[1]; f->ckRlT = s.p[2]; f->ckMkT = s.p[3];
+                }
                 else if (f->type == FxProc::filter)
                 {
                     f->ft = (int) s.p[0] == 2 ? 2 : 1; f->fFT = s.p[1]; f->fQT = s.p[2]; f->lfoCT = s.p[3]; f->lfoHz = s.p[4];
@@ -1200,7 +1385,7 @@ private:
                         S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
                         if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
                         if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 9) S.src[S.nSrc++] = (int) x;
-                        if (S.type >= 1 && S.type <= 8)
+                        if (S.type >= 1 && S.type <= 11)
                         {
                             const juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
                             auto& pp = procs[key];
@@ -1570,122 +1755,6 @@ struct CxChain
     }
 };
 
-//==============================================================================
-// The browser's DynamicsCompressorNode (the Web Audio "dynamics compressor kernel"): 6 ms look-ahead, a static curve with a
-// soft knee (k found by bisection), a detector with fast saturation release, attack / adaptive release computed every 32
-// samples, a sine warp of the gain and the automatic make-up gain (full range gain ^ −0.6). Stereo shares one detector.
-struct CompKernel
-{
-    static constexpr int kDiv = 32, kBuf = 1024, kMask = kBuf - 1;
-    float buf[2][kBuf] {};
-    int rd = 0, wr = 0, preFrames = -1, divPos = 0;
-    float detectorAverage = 1, compressorGain = 1, maxAttackDiffDb = -1;   // at rest (the screen's compressor has been running in silence long before the first note)
-    // per-division values
-    float envelopeRate = 1, scaledDesired = 1, totalMul = 1, satReleaseFrames = 1;
-    // static curve
-    float dbThreshold = -1000, dbKnee = -1, ratio = -1, linearThreshold = 0, slope = 1, kneeThresholdDb = 0, kneeThreshold = 0, ykneeThresholdDb = 0, K = 1;
-
-    static float d2l (float db) { return std::pow (10.f, .05f * db); }
-    static float l2d (float x) { return 20.f * std::log10 (x); }
-    float kneeCurve (float x, float k) const { if (x < linearThreshold) return x; return linearThreshold + (1 - std::exp (-k * (x - linearThreshold))) / k; }
-    float saturate (float x, float k) const
-    {
-        if (x < kneeThreshold) return kneeCurve (x, k);
-        const float xDb = l2d (x), yDb = ykneeThresholdDb + slope * (xDb - kneeThresholdDb);
-        return d2l (yDb);
-    }
-    float slopeAt (float x, float k) const
-    {
-        if (x < linearThreshold) return 1;
-        const float x2 = x * 1.001f, xDb = l2d (x), x2Db = l2d (x2), yDb = l2d (kneeCurve (x, k)), y2Db = l2d (kneeCurve (x2, k));
-        return (y2Db - yDb) / (x2Db - xDb);
-    }
-    float kAtSlope (float desired) const
-    {
-        const float x = d2l (dbThreshold + dbKnee);
-        float minK = .1f, maxK = 10000, k = 5;
-        for (int i = 0; i < 15; ++i) { const float s = slopeAt (x, k); if (s < desired) maxK = k; else minK = k; k = std::sqrt (minK * maxK); }
-        return k;
-    }
-    float curve (float th, float kn, float ra)
-    {
-        if (th != dbThreshold || kn != dbKnee || ra != ratio)
-        {
-            dbThreshold = th; linearThreshold = d2l (th); dbKnee = kn; ratio = ra; slope = 1 / ra;
-            const float k = kAtSlope (1 / ra);
-            kneeThresholdDb = th + kn; kneeThreshold = d2l (kneeThresholdDb); ykneeThresholdDb = l2d (kneeCurve (kneeThreshold, k));
-            K = k;
-        }
-        return K;
-    }
-
-    // one division's envelope (the kernel's outer loop)
-    void division (double sr, float th, float ra, float attack, float release, float post, float kn = 6.f)
-    {
-        const float k = curve (th, kn, ra);
-        const float fullRangeGain = saturate (1, k);
-        const float makeup = std::pow (1 / fullRangeGain, .6f);
-        totalMul = post * makeup;   // dB post gain 0, effect blend 1
-        const float attackFrames = juce::jmax (.001f, attack) * (float) sr, releaseFrames = (float) sr * release;
-        satReleaseFrames = .0025f * (float) sr;
-        const float y1 = releaseFrames * .09f, y2 = releaseFrames * .16f, y3 = releaseFrames * .42f, y4 = releaseFrames * .98f;
-        const float kA = .9999999999999998f * y1 + 1.8432219684323923e-16f * y2 - 1.9373394351676423e-16f * y3 + 8.824516011816245e-18f * y4;
-        const float kB = -1.5788320352845888f * y1 + 2.3305837032074286f * y2 - .9141194204840429f * y3 + .1623677525612032f * y4;
-        const float kC = .5334142869106424f * y1 - 1.272736789213631f * y2 + .9258856042207512f * y3 - .18656310191776226f * y4;
-        const float kD = .08783463138207234f * y1 - .1694162967925622f * y2 + .08588057951595272f * y3 - .00429891410546283f * y4;
-        const float kE = -.042416883008123074f * y1 + .1115693827987602f * y2 - .09764676325265872f * y3 + .03218336823883186f * y4;
-        if (! std::isfinite (detectorAverage)) detectorAverage = 1;
-        const float desired = detectorAverage;
-        scaledDesired = std::asin (desired) / juce::MathConstants<float>::halfPi;
-        const bool releasing = scaledDesired > compressorGain;
-        float diffDb = l2d (compressorGain / scaledDesired);
-        if (releasing)
-        {
-            maxAttackDiffDb = -1;
-            if (! std::isfinite (diffDb)) diffDb = -1;
-            float x = juce::jlimit (-12.f, 0.f, diffDb); x = .25f * (x + 12);
-            const float x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
-            const float rf = kA + kB * x + kC * x2 + kD * x3 + kE * x4;
-            envelopeRate = d2l (5.f / rf);
-        }
-        else
-        {
-            if (! std::isfinite (diffDb)) diffDb = 1;
-            if (maxAttackDiffDb == -1 || maxAttackDiffDb < diffDb) maxAttackDiffDb = diffDb;
-            const float eff = juce::jmax (.5f, maxAttackDiffDb);
-            envelopeRate = 1 - std::pow (.25f / eff, 1 / attackFrames);
-        }
-    }
-
-    // th dB, ratio, attack s, release s, post (linear make-up after the node)
-    void process (float* L, float* R, int n, double sr, float th, float ra, float attack, float release, float post, float kn = 6.f)
-    {
-        const int pf = juce::jmin (kBuf - 1, (int) (.006 * sr));
-        if (pf != preFrames) { preFrames = pf; std::memset (buf, 0, sizeof (buf)); rd = 0; wr = pf; }
-        const float k = curve (th, kn, ra);
-        for (int i = 0; i < n; ++i)
-        {
-            if (divPos == 0) division (sr, th, ra, attack, release, post, kn);
-            const float l = L[i], r = R[i];
-            buf[0][wr] = l; buf[1][wr] = r;
-            const float in = juce::jmax (std::abs (l), std::abs (r));
-            const float shaped = saturate (in, k);
-            const float att = in <= .0001f ? 1.f : shaped / in;
-            float attDb = -l2d (att); attDb = juce::jmax (2.f, attDb);
-            const float satRate = d2l (attDb / satReleaseFrames) - 1;
-            const float rate = att > detectorAverage ? satRate : 1;
-            detectorAverage += (att - detectorAverage) * rate;
-            detectorAverage = juce::jmin (1.f, detectorAverage);
-            if (! std::isfinite (detectorAverage)) detectorAverage = 1;
-            if (envelopeRate < 1) compressorGain += (scaledDesired - compressorGain) * envelopeRate;
-            else { compressorGain *= envelopeRate; compressorGain = juce::jmin (1.f, compressorGain); }
-            const float g = std::sin (juce::MathConstants<float>::halfPi * compressorGain) * totalMul;
-            L[i] = buf[0][rd] * g; R[i] = buf[1][rd] * g;
-            rd = (rd + 1) & kMask; wr = (wr + 1) & kMask;
-            if (++divPos == kDiv) divPos = 0;
-        }
-    }
-};
 
 // LOOP BAKE (stage 2, step 6): a track the screen sees left alone plays two recorded takes of its loop (voices + strip, before the
 // fader) instead of computing them; the fader, low-cut, insert and SEND stay live. Buffers are made on the message thread.
