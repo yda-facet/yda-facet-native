@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.23.0 the circuit models (TUBE AMP, 不死鳥ブルース, Poko-chin) in the app: the screen describes its node graph (engine 20)
 // 0.22.0 SEND / MASTER FX LPF / HPF / BPF, TREMOLO and COMP in the app (engine 19)
 // 0.21.0 SEND / MASTER FX GRAIN and FLANGER in the app; the screen frees REVERB rooms it no longer uses (facetNatFree) (engine 18)
 // 0.20.0 LIVE REC: the app records its own master while the screen's ● REC runs and hands the take back, lined up to the sample (engine 17)
@@ -427,7 +428,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.22.0',engine:19,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.23.0',engine:20,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -521,6 +522,7 @@ static const char* userScript = R"JS(
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…], m}  the SEND FX board(s) and the MASTER FX board — see FxHost in NativeEngine.h
 //   facetNatMaster {eq, peq, flt, bc, sg, glue, iso, sf, mg, soft}  the master path (see setMasterDesc)
+//   facetNatCurve {k, d}       a wave-shaper curve for the circuit models (float32, base64), sent once
 //   facetNatFree {ids:[…]}     samples the screen no longer uses (old REVERB rooms) are dropped
 //   facetNatRec {on, w}         LIVE REC from browser time w / stop → facetNatRecData {i, n, sr, frames, dropped, d} (int16 stereo, base64, in pieces)
 //   facetNatBake {i, on, w, len}   bake a track's loop from the loop starting at w (len seconds) / back to live
@@ -653,7 +655,19 @@ public:
                     if ((int) a->size() >= g + 12) g += 12 + 2 * (int) F (g + 11);
                     if ((int) a->size() >= g + 6) { r.glR0 = (float) F (g); r.glT = F (g + 1); r.peC = (float) F (g + 2); r.peTau = juce::jmax (.001f, (float) F (g + 3)); r.peK = (float) F (g + 4); r.peT = juce::jmax (.01, F (g + 5)); }
                     if ((int) a->size() >= g + 7) r.nid = (int) F (g + 6);   // KEY: the note's id
-                    if ((int) a->size() >= g + 11) { r.pm = F (g + 7) != 0; r.mdT = (int) F (g + 8); r.mdD = (float) F (g + 9); r.mdHz = (float) F (g + 10); }   // XY PAD / MOD
+                    if ((int) a->size() >= g + 11) { r.pm = F (g + 7) != 0; r.mdT = (int) F (g + 8); r.mdD = (float) F (g + 9); r.mdHz = (float) F (g + 10); }
+                if ((int) a->size() >= g + 12) r.chkMask = (juce::uint32) F (g + 11);   // CHOKE GROUP (0.23.0)
+                if ((int) a->size() >= g + 17) { r.ldMode = (int) F (g + 12); r.ldRes = (float) F (g + 13); r.ldDrive = (float) F (g + 14); r.ldDet = (float) F (g + 15); r.ldAcc = (float) F (g + 16); }   // ACID / LADDER
+                if ((int) a->size() >= g + 18)   // stacked filters: n, then [type, Hz, start Hz, tau, Q, level, res, drive] each
+                {
+                    const int nx = juce::jlimit (0, 4, (int) F (g + 17));
+                    for (int x = 0; x < nx && (int) a->size() >= g + 18 + 8 * (x + 1); ++x)
+                    {
+                        const int o = g + 18 + 8 * x; auto& X = r.xf[x];
+                        X.type = (int) F (o); X.fc = (float) F (o + 1); X.fStart = (float) F (o + 2); X.fTau = (float) F (o + 3); X.q = (float) F (o + 4); X.comp = (float) F (o + 5); X.res = (float) F (o + 6); X.drive = (float) F (o + 7);
+                        r.nXf = x + 1;
+                    }
+                }   // XY PAD / MOD
                 }
                 engine->push (r);
             }
@@ -761,6 +775,15 @@ public:
     {
         if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
         engine->setFx (v, [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
+    }
+
+    // facetNatCurve: a wave-shaper curve the circuit models use (sent once per curve)
+    void onCurve (const juce::var& v)
+    {
+        if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
+        juce::MemoryOutputStream mo; juce::Base64::convertFromBase64 (mo, v["d"].toString());
+        std::vector<float> d (mo.getDataSize() / 4); std::memcpy (d.data(), mo.getData(), d.size() * 4);
+        engine->setCurve (v["k"].toString(), std::move (d));
     }
 
     // facetNatFree: drop samples the screen no longer uses (REVERB rooms replaced after a SIZE change; the built rooms keep their own copy)
@@ -892,6 +915,7 @@ public:
                      .withEventListener ("facetNatMaster", [this] (juce::var v) { nat.onMaster (v); })
                      .withEventListener ("facetNatRec",    [this] (juce::var v) { nat.onRec (v); })
                      .withEventListener ("facetNatFree",   [this] (juce::var v) { nat.onFree (v); })
+                     .withEventListener ("facetNatCurve",  [this] (juce::var v) { nat.onCurve (v); })
                      .withEventListener ("facetNatStrip",  [this] (juce::var v) { nat.onStrip (v); })
                      .withEventListener ("facetNatCx",     [this] (juce::var v) { nat.onCx (v); })
                      .withEventListener ("facetNatBake",   [this] (juce::var v) { nat.onBake (v); })
