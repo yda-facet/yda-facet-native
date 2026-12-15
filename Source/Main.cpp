@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.19.0 the master path in the app (SMP EQ, master EQ / filter, MASTER FX, bus comp, GLUE, isolator, master comp + clipper) and its meter (engine 16)
 // 0.18.0 the XY PAD (pitch / mod wheels: BEND, VIB, FILTER, TREM) and recorded step MOD in the app (engine 15)
 // 0.17.0 KEY notes in the app: held notes are released by the key-up (facetNatRel) (engine 14)
 // 0.16.0 GLIDE and PITCH ENV in the app (engine 13)
@@ -423,7 +424,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.18.0',engine:15,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.19.0',engine:16,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -515,13 +516,14 @@ static const char* userScript = R"JS(
 //   facetNatRel {r:[[track, whenMs, nid]]}
 //   facetNatPm {p:[[track, whenMs, bend, vib, vibHz, vibTau, trem, cut]]}  (XY PAD bus)  (KEY: a key-up releases note nid)
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
-//   facetNatFx {on, kill, b:[…]}  the SEND FX board(s) — see FxHost in NativeEngine.h
+//   facetNatFx {on, kill, b:[…], m}  the SEND FX board(s) and the MASTER FX board — see FxHost in NativeEngine.h
+//   facetNatMaster {eq, peq, flt, bc, sg, glue, iso, sf, mg, soft}  the master path (see setMasterDesc)
 //   facetNatBake {i, on, w, len}   bake a track's loop from the loop starting at w (len seconds) / back to live
 //   facetNatSh {n, st, v:[…]}   the screen's S&H steps for the LFO (one value per st samples of an n-sample second)
 //   facetNatStrip {i, on, lo, hi, ring, rhz}   a track's strip;  facetNatCx {i, w, q, chp, tail, st:[…]}  a CHAOS (re)build at time w
 //   facetNatEq {i, b, out, dk, cmp}   a track's insert EQ, frequency ducker and compressor [threshold, ratio, attack s, release s, make-up];  facetNatDk {d:[[track, whenMs, gainDb, release]]}
 //   facetNatPing {j}           → facetNatPong {j, n}: the screen works out the clock offset and sends facetNatClock {off}
-// While on, facetNatStat {cpu, voices, late, lat, sr} goes back twice a second.
+// While on, facetNatStat {cpu, voices, late, lat, sr} goes back twice a second, and facetNatMeter {p, gr} (master peak, bus comp dB) 30 times.
 class NatBridge final : private juce::Timer
 {
 public:
@@ -540,7 +542,7 @@ public:
             const bool ok = engine->start (err, v.hasProperty ("buf") ? (int) v["buf"] : 256);
             o->setProperty ("on", ok);
             o->setProperty ("err", err);
-            if (ok) startTimer (500);
+            if (ok) startTimer (33);   // 30 Hz: the master meter; the stats every 15th tick
         }
         else
         {
@@ -756,6 +758,13 @@ public:
         engine->setFx (v, [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
     }
 
+    // facetNatMaster: the master path (the glue's room is a sample sent with facetNatSample)
+    void onMaster (const juce::var& v)
+    {
+        if (engine == nullptr) engine = std::make_unique<facet::NativeEngine>();
+        engine->setMasterDesc (v, [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
+    }
+
     void onPing (const juce::var& v)
     {
         auto* o = new juce::DynamicObject();
@@ -770,6 +779,19 @@ private:
     void timerCallback() override
     {
         if (engine == nullptr || ! emit) return;
+        {
+            const float pk = engine->takeMasterPeak();
+            if (pk > 0 || meterLive)
+            {
+                meterLive = pk > 0;
+                auto* m = new juce::DynamicObject();
+                m->setProperty ("p", std::round (pk * 10000.f) / 10000.0);
+                m->setProperty ("gr", std::round (engine->masterGr() * 100.f) / 100.0);
+                emit ("facetNatMeter", juce::var (m));
+            }
+        }
+        if (++tick < 15) return;
+        tick = 0;
         engine->reapCx();
         auto* o = new juce::DynamicObject();
         o->setProperty ("cpu", engine->cpu());
@@ -783,6 +805,7 @@ private:
         emit ("facetNatStat", juce::var (o));
     }
 
+    int tick = 0; bool meterLive = false;
     struct Part { int ch = 1, len = 0; double sr = 48000; juce::MemoryBlock bytes; void reset() { bytes.reset(); } };
     std::unique_ptr<facet::NativeEngine> engine;
     std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
@@ -828,6 +851,7 @@ public:
                      .withEventListener ("facetNatDk",     [this] (juce::var v) { nat.onDk (v); })
                      .withEventListener ("facetNatClock",  [this] (juce::var v) { nat.onClock (v); })
                      .withEventListener ("facetNatFx",     [this] (juce::var v) { nat.onFx (v); })
+                     .withEventListener ("facetNatMaster", [this] (juce::var v) { nat.onMaster (v); })
                      .withEventListener ("facetNatStrip",  [this] (juce::var v) { nat.onStrip (v); })
                      .withEventListener ("facetNatCx",     [this] (juce::var v) { nat.onCx (v); })
                      .withEventListener ("facetNatBake",   [this] (juce::var v) { nat.onBake (v); })
