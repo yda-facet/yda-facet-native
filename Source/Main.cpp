@@ -15,6 +15,7 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.21.0 SEND / MASTER FX GRAIN and FLANGER in the app; the screen frees REVERB rooms it no longer uses (facetNatFree) (engine 18)
 // 0.20.0 LIVE REC: the app records its own master while the screen's ● REC runs and hands the take back, lined up to the sample (engine 17)
 // 0.19.0 the master path in the app (SMP EQ, master EQ / filter, MASTER FX, bus comp, GLUE, isolator, master comp + clipper) and its meter (engine 16)
 // 0.18.0 the XY PAD (pitch / mod wheels: BEND, VIB, FILTER, TREM) and recorded step MOD in the app (engine 15)
@@ -425,7 +426,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.20.0',engine:17,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.21.0',engine:18,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -519,6 +520,7 @@ static const char* userScript = R"JS(
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…], m}  the SEND FX board(s) and the MASTER FX board — see FxHost in NativeEngine.h
 //   facetNatMaster {eq, peq, flt, bc, sg, glue, iso, sf, mg, soft}  the master path (see setMasterDesc)
+//   facetNatFree {ids:[…]}     samples the screen no longer uses (old REVERB rooms) are dropped
 //   facetNatRec {on, w}         LIVE REC from browser time w / stop → facetNatRecData {i, n, sr, frames, dropped, d} (int16 stereo, base64, in pieces)
 //   facetNatBake {i, on, w, len}   bake a track's loop from the loop starting at w (len seconds) / back to live
 //   facetNatSh {n, st, v:[…]}   the screen's S&H steps for the LFO (one value per st samples of an n-sample second)
@@ -760,6 +762,12 @@ public:
         engine->setFx (v, [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
     }
 
+    // facetNatFree: drop samples the screen no longer uses (REVERB rooms replaced after a SIZE change; the built rooms keep their own copy)
+    void onFree (const juce::var& v)
+    {
+        if (auto* a = v["ids"].getArray()) for (auto& x : *a) { bufs.erase ((int) x); parts.erase ((int) x); }
+    }
+
     // facetNatRec: start the app's own take at the screen recorder's first sample, or stop it (the take then goes back in pieces)
     void onRec (const juce::var& v)
     {
@@ -882,6 +890,7 @@ public:
                      .withEventListener ("facetNatFx",     [this] (juce::var v) { nat.onFx (v); })
                      .withEventListener ("facetNatMaster", [this] (juce::var v) { nat.onMaster (v); })
                      .withEventListener ("facetNatRec",    [this] (juce::var v) { nat.onRec (v); })
+                     .withEventListener ("facetNatFree",   [this] (juce::var v) { nat.onFree (v); })
                      .withEventListener ("facetNatStrip",  [this] (juce::var v) { nat.onStrip (v); })
                      .withEventListener ("facetNatCx",     [this] (juce::var v) { nat.onCx (v); })
                      .withEventListener ("facetNatBake",   [this] (juce::var v) { nat.onBake (v); })
