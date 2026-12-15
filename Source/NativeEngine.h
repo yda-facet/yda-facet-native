@@ -70,6 +70,7 @@ struct Recipe
     // linearRamp; the sample reads it every 128 samples, the oscillators every sample); PITCH ENV = peC cents on top of the detune that fall
     // away: peK = 0 an exponential (time constant peTau, after 1 ms), else a 48-point curve (1 − x)^peK over peT seconds
     float glR0 = 1; double glT = 0; float peC = 0, peTau = .05f, peK = 0; double peT = 0;
+    int nid = 0;                  // KEY (engine 14): the note's id, so a key-up can release it (0: not released from outside)
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
     int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k
@@ -243,6 +244,7 @@ struct LfoTables
 };
 
 struct Duck { int track; double whenMs; float depth; };
+struct RelEv { int track; double whenMs; int nid; };   // KEY: a key-up releases note nid at whenMs (like the screen's voiceRelease)
 
 //==============================================================================
 // The browser's biquad (Web Audio spec, Audio EQ Cookbook). LP/HP take Q in dB, BP takes it as a plain number.
@@ -1135,6 +1137,7 @@ struct Voice
     double pos = 0;               // read position in source samples
     double srcEnd = 0;
     double lE = 0, lD = 0;        // loop: end frame and length in source frames (lE = 0: not looping)
+    juce::int64 relAbs = -1;      // KEY: absolute sample where a key-up released it (−1: none)
     double oPhase[8] {}, mPhase[8] {}, subPhase = 0, drPhase = 0, nzPos = 0; int slot = 0; bool sDone = false; int dr1 = 0, dr2 = 0; float drFac = 0;   // oscillators (cycles) and whether the sample has stopped
     juce::int64 age = 0;          // samples since start
     float env = 1;
@@ -1532,6 +1535,7 @@ struct Track
 {
     static constexpr int maxVoices = 16;
     Voice voices[maxVoices];
+    juce::int64 relAt[8] {}; int relId[8] {}; int nRel = 0;   // KEY releases waiting for their note to start
     struct Dirt { Os2xShaper sh[3]; float cu[2048] {}; };
     std::vector<Dirt> dirt = std::vector<Dirt> ((size_t) maxVoices);   // DIRT shaper state and curve per voice slot (on the heap)
     std::atomic<float> vol { .9f }, hz { 10.f }, wet { 0.f };
@@ -1632,6 +1636,15 @@ public:
         ring[(size_t) (n1 > 0 ? s1 : s2)] = r;
         fifo.finishedWrite (1);
         return true;
+    }
+
+    void pushRelease (const RelEv& e)
+    {
+        int s1, n1, s2, n2;
+        relFifo.prepareToWrite (1, s1, n1, s2, n2);
+        if (n1 + n2 < 1) return;
+        relRing[(size_t) (n1 > 0 ? s1 : s2)] = e;
+        relFifo.finishedWrite (1);
     }
 
     void pushDuck (const Duck& d)
@@ -1828,6 +1841,18 @@ private:
             nWait = keep;
         }
 
+        relFifo.prepareToRead (relFifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k)
+        {
+            const auto& e = relRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
+            if (e.track < 0 || e.track >= numTracks || e.nid <= 0) continue;
+            auto& t = tracks[e.track]; const juce::int64 at = juce::jmax (sampleNow, toSample (e.whenMs));
+            bool hit = false;
+            for (auto& v : t.voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
+            if (! hit && t.nRel < 8) { t.relAt[t.nRel] = at; t.relId[t.nRel] = e.nid; ++t.nRel; }
+        }
+        relFifo.finishedRead (n1 + n2);
+
         duckFifo.prepareToRead (duckFifo.getNumReady(), s1, n1, s2, n2);
         for (int k = 0; k < n1 + n2; ++k)
         {
@@ -1984,6 +2009,8 @@ private:
         v = Voice();
         v.active = true; v.rc = r;
         v.slot = (int) (slot - t.voices);
+        if (r.nid > 0)   // a key-up that came before the note started
+            for (int k = 0; k < t.nRel; ++k) if (t.relId[k] == r.nid) { v.relAbs = t.relAt[k]; t.relAt[k] = t.relAt[t.nRel - 1]; t.relId[k] = t.relId[t.nRel - 1]; --t.nRel; break; }
         if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
         if (r.dType >= 0) { auto& D = t.dirt[(size_t) v.slot]; for (auto& o : D.sh) o = Os2xShaper(); dirtCurve (D.cu, r.dType, r.dDrv); }
         v.lat = (r.drvK > 0 || r.foldK > 0) ? 128 : 0;
@@ -2325,8 +2352,15 @@ private:
         const double aS = r.a * rate;
         const float dCoef = (float) (1.0 - std::exp (-1.0 / (juce::jmax (.005f, r.d / 3) * rate)));
         const float rCoef = (float) (1.0 - std::exp (-1.0 / (juce::jmax (.005f, r.r / 3) * rate)));
-        const juce::int64 relAt = r.gate > 0 ? (juce::int64) (juce::jmax (r.gate, (double) r.a + .005) * rate) : -1;
-        const juce::int64 stopAt = r.stopSec >= 0 ? (juce::int64) (r.stopSec * rate) : -1;
+        juce::int64 relAt = r.gate > 0 ? (juce::int64) (juce::jmax (r.gate, (double) r.a + .005) * rate) : -1;
+        juce::int64 stopAt = r.stopSec >= 0 ? (juce::int64) (r.stopSec * rate) : -1;
+        if (v.relAbs >= 0)   // KEY released: the envelope falls from where it is now, the note stops r × 1.5 + 50 ms later
+        {
+            const juce::int64 ra = juce::jmax<juce::int64> (0, v.relAbs - (v.startSample - v.lat));
+            relAt = relAt >= 0 ? juce::jmin (relAt, ra) : ra;
+            const juce::int64 sa = ra + (juce::int64) ((r.r * 1.5 + .05) * rate);
+            stopAt = stopAt >= 0 ? juce::jmin (stopAt, sa) : sa;
+        }
         const juce::int64 fadeS = r.fadeAt >= 0 ? (juce::int64) std::ceil (r.fadeAt * rate) : -1;
         const float fdCoef = (float) (1.0 - std::exp (-1.0 / (.002 * rate)));
 
@@ -2557,5 +2591,7 @@ private:
     std::mutex cxMx; std::vector<std::unique_ptr<CxChain>> cxOwned;
     juce::AbstractFifo duckFifo { 256 };
     std::vector<Duck> duckRing = std::vector<Duck> (256);
+    juce::AbstractFifo relFifo { 256 };
+    std::vector<RelEv> relRing = std::vector<RelEv> (256);
 };
 } // namespace facet
