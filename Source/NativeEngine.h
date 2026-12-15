@@ -38,6 +38,7 @@ struct SampleBuf
 };
 
 // One note, fully worked out by the screen.
+struct CustomWave;
 struct Recipe
 {
     int track = 0;
@@ -59,6 +60,12 @@ struct Recipe
     int nOsc = 0, oscW = 0; float oscG = 0, subG = 0, drC = 0; double oscHz = 0, drHz = 0;
     float oDet[8] {}; float oPh[8] {};
     double sampleStop = -1;       // with oscillators: when the sample alone stops (seconds after start; −1: its end)
+    // SYNTH 2 (engine 12): oscW 7 = a CustomWave (DIRT / RANDOM / USER), 8 = FM (a sine carrier, its frequency moved by a sine at
+    // fmR × the note, index fmI Hz falling to 12 % with fmTau); NOISE = the screen's 2-second noise buffer looped at nzRate from nzOff;
+    // DIRT's shaper (dType ≥ 0) on the oscillators (PRE) or after the filter (POST), the browser's 2× oversampled WaveShaper
+    const CustomWave* cw = nullptr; float fmR = 2, fmI = 0, fmTau = .1f;
+    const SampleBuf* nzBuf = nullptr; double nzRate = 1, nzOff = 0; float nzG = 0;
+    int dType = -1; float dDrv = 0, dGain = 1; bool dPost = false;
     // shapers
     int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
     int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k
@@ -140,6 +147,70 @@ struct ChromeOsc
     }
     static ChromeOsc& get() { static ChromeOsc O; return O; }
 };
+
+// A PeriodicWave the screen made (DIRT, RANDOM, USER): coefficients real[k] (cos) and imag[k] (sin), k < H. Built like the browser's
+// own: range r keeps the partials k ≤ min(H − 1, 2048·2^(−r/3)), all scaled by the peak of range 0. Ranges that keep every partial
+// share one table, so a wave holds only its distinct tables.
+struct CustomWave
+{
+    static constexpr int N = ChromeOsc::N, NR = ChromeOsc::NR;
+    std::vector<float> t; int idx[NR] {};
+    CustomWave (const std::vector<float>& re, const std::vector<float>& im)
+    {
+        const int H = (int) juce::jmin (re.size(), im.size());
+        std::vector<double> C ((size_t) N), S ((size_t) N);
+        for (int k = 0; k < N; ++k) { C[(size_t) k] = std::cos (juce::MathConstants<double>::twoPi * k / N); S[(size_t) k] = std::sin (juce::MathConstants<double>::twoPi * k / N); }
+        std::vector<double> acc ((size_t) N, 0.0); std::vector<std::vector<double>> T; int done = 0, last = -1;
+        for (int r = NR - 1; r >= 0; --r)
+        {
+            const int np = juce::jmin (H - 1, juce::jmin (N / 2 - 1, (int) (std::pow (2.0, -r / 3.0) * (N / 2))));
+            for (int n = done + 1; n <= np; ++n)
+            {
+                const double a = re[(size_t) n], b = im[(size_t) n];
+                if (a != 0 || b != 0) for (int k = 0; k < N; ++k) { const size_t m = (size_t) (((long long) n * k) % N); acc[(size_t) k] += a * C[m] + b * S[m]; }
+            }
+            if (np != last || T.empty()) { T.push_back (acc); last = np; }
+            done = juce::jmax (done, np);
+            idx[r] = (int) T.size() - 1;
+        }
+        double mx = 0; for (auto v : T[(size_t) idx[0]]) mx = std::max (mx, std::abs (v));
+        const double sc = mx > 0 ? 1.0 / mx : 1.0;
+        t.assign (T.size() * (N + 1), 0.f);
+        for (size_t j = 0; j < T.size(); ++j) { float* d = t.data() + j * (N + 1); for (int k = 0; k < N; ++k) d[k] = (float) (T[j][(size_t) k] * sc); d[N] = d[0]; }
+    }
+    float value (int r1, int r2, float fac, double x) const
+    {
+        const double p = x * N; const int i = juce::jlimit (0, N - 1, (int) p); const float fr = (float) (p - i);
+        const float* a = t.data() + (size_t) idx[r1] * (N + 1); const float* b = t.data() + (size_t) idx[r2] * (N + 1);
+        const float va = a[i] + (a[i + 1] - a[i]) * fr, vb = b[i] + (b[i + 1] - b[i]) * fr;
+        return va + (vb - va) * fac;
+    }
+};
+
+// DIRT's shaper curves (the screen's 2048-point WaveShaper curves): 0 SOFT, 1 DRIVE, 2 FUZZ, 3 FOLD, 4 RECT, 5 CRUSH
+static inline void dirtCurve (float* cu, int type, float d)
+{
+    const int N = 2048; const double g = 1 + d * 14.0, pi = juce::MathConstants<double>::pi;
+    for (int i = 0; i < N; ++i)
+    {
+        const double x = (double) i / (N - 1) * 2 - 1, y = x * g; double v;
+        if (type == 0) v = std::tanh (y) / std::tanh (g);
+        else if (type == 1) v = std::atan (y * 1.6) / std::atan (g * 1.6);
+        else if (type == 2) v = (y > 0 ? 1 : y < 0 ? -1 : 0) * (1 - std::exp (-std::abs (y) * 2)) / (1 - std::exp (-g * 2));
+        else if (type == 3) v = std::sin (x * (1 + d * 5) * pi / 2);
+        else if (type == 4) v = (std::abs (std::tanh (y)) * 2 - 1) * .8 + x * .2;
+        else { const double q = juce::jmax (2.0, std::floor (32 - d * 29 + .5)); v = std::floor (x * q + .5) / q; }
+        cu[i] = (float) v;
+    }
+}
+static inline float curveRead (const float* cu, float x)   // the browser's WaveShaper lookup (2048 points over −1…1, linear)
+{
+    const float v = 1023.5f * (x + 1.f);
+    if (! (v > 0)) return cu[0];
+    if (v >= 2047.f) return cu[2047];
+    const int k = (int) v; const float f = v - (float) k;
+    return cu[k] + (cu[k + 1] - cu[k]) * f;
+}
 
 // LFO shapes: kind 0 = the browser's oscillator (above), kind 1 = the screen's 1-second LFO buffer, w 4 = S&H.
 struct LfoTables
@@ -1060,7 +1131,7 @@ struct Voice
     double pos = 0;               // read position in source samples
     double srcEnd = 0;
     double lE = 0, lD = 0;        // loop: end frame and length in source frames (lE = 0: not looping)
-    double oPhase[8] {}, subPhase = 0, drPhase = 0; bool sDone = false; int dr1 = 0, dr2 = 0; float drFac = 0;   // oscillators (cycles) and whether the sample has stopped
+    double oPhase[8] {}, mPhase[8] {}, subPhase = 0, drPhase = 0, nzPos = 0; int slot = 0; bool sDone = false; int dr1 = 0, dr2 = 0; float drFac = 0;   // oscillators (cycles) and whether the sample has stopped
     juce::int64 age = 0;          // samples since start
     float env = 1;
     float killGain = 1, killCoef = 0; juce::int64 killAt = -1;
@@ -1457,6 +1528,8 @@ struct Track
 {
     static constexpr int maxVoices = 16;
     Voice voices[maxVoices];
+    struct Dirt { Os2xShaper sh[3]; float cu[2048] {}; };
+    std::vector<Dirt> dirt = std::vector<Dirt> ((size_t) maxVoices);   // DIRT shaper state and curve per voice slot (on the heap)
     std::atomic<float> vol { .9f }, hz { 10.f }, wet { 0.f };
     float volNow = .9f, hzNow = -1, wetNow = 0;
     bool wasBusy = false, sending = false;
@@ -1887,7 +1960,7 @@ private:
 
     void startVoice (const Recipe& r, juce::int64 at, double rate)
     {
-        if (r.track < 0 || r.track >= numTracks || (r.buf == nullptr && r.nOsc <= 0 && r.subG <= 0)) return;
+        if (r.track < 0 || r.track >= numTracks || (r.buf == nullptr && r.nOsc <= 0 && r.subG <= 0 && r.nzBuf == nullptr)) return;
         auto& t = tracks[r.track];
         if (t.bake != nullptr && t.bake->state == 3) return;   // the recorded take already holds this note
         // choke: the previous note of this track fades out quickly when this one starts
@@ -1906,6 +1979,9 @@ private:
         auto& v = *slot;
         v = Voice();
         v.active = true; v.rc = r;
+        v.slot = (int) (slot - t.voices);
+        if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
+        if (r.dType >= 0) { auto& D = t.dirt[(size_t) v.slot]; for (auto& o : D.sh) o = Os2xShaper(); dirtCurve (D.cu, r.dType, r.dDrv); }
         v.lat = (r.drvK > 0 || r.foldK > 0) ? 128 : 0;
         v.startSample = at + v.lat;
         for (int k = 0; k < juce::jmin (8, r.nOsc); ++k) v.oPhase[k] = r.oPh[k];
@@ -1957,7 +2033,7 @@ private:
         const bool baked = t.bake != nullptr && t.bake->state == 3;
         if (! baked)
         {
-            for (auto& v : t.voices) if (v.active) renderVoice (v, L, R, n, rate);
+            for (auto& v : t.voices) if (v.active) renderVoice (v, L, R, n, rate, t);
             strip (t, L, R, n, rate);
         }
         else
@@ -2216,12 +2292,13 @@ private:
         }
     }
 
-    void renderVoice (Voice& v, float* L, float* R, int n, double rate)
+    void renderVoice (Voice& v, float* L, float* R, int n, double rate, Track& tk)
     {
         const auto& LT = LfoTables::get();
         const bool lfP = r_lfo (v, 0), lfC = r_lfo (v, 1), lfA = r_lfo (v, 2), lfN = r_lfo (v, 3);
         const auto& r = v.rc;
-        const bool hasB = r.buf != nullptr, hasO = r.nOsc > 0 || r.subG > 0;
+        const bool hasB = r.buf != nullptr, hasO = r.nOsc > 0 || r.subG > 0 || r.nzBuf != nullptr;
+        auto& DD = tk.dirt[(size_t) v.slot]; const float* dcu = DD.cu; auto& dsh = DD.sh;
         const float* s0 = hasB ? r.buf->data.getReadPointer (0) : nullptr;
         const float* s1 = hasB ? r.buf->data.getReadPointer (v.stereo ? 1 : 0) : nullptr;
         const double step = hasB ? r.rate * r.buf->sampleRate / rate : 0.0;
@@ -2292,14 +2369,25 @@ private:
                         dr = r.drC * CO.value (0, v.dr1, v.dr2, v.drFac, v.drPhase);
                         v.drPhase += r.drHz / rate; v.drPhase -= std::floor (v.drPhase);
                     }
+                    const double Ig = r.oscW == 8 ? (t < .001 ? r.fmI : r.fmI * (.12 + .88 * std::exp (-(t - .001) / r.fmTau))) : 0.0;
                     for (int k = 0; k < juce::jmin (8, r.nOsc); ++k)
                     {
-                        const double f = r.oscHz * std::exp2 ((r.oDet[k] + dr + c) / 1200.0);
-                        int r1, r2; float fac; ChromeOsc::prep (f, rate, r1, r2, fac);
-                        o += CO.value (r.oscW, r1, r2, fac, v.oPhase[k]);
+                        const double dm = std::exp2 ((r.oDet[k] + dr + c) / 1200.0);
+                        double f = r.oscHz * dm;
+                        if (r.oscW == 8)   // FM: the modulator's output (× index, in Hz) joins the carrier's frequency before its detune
+                        {
+                            const double fm = r.oscHz * r.fmR * dm;
+                            int m1, m2; float mf; ChromeOsc::prep (std::abs (fm), rate, m1, m2, mf);
+                            const float mo = CO.value (0, m1, m2, mf, v.mPhase[k]);
+                            v.mPhase[k] += fm / rate; v.mPhase[k] -= std::floor (v.mPhase[k]);
+                            f = (r.oscHz + Ig * mo) * dm;
+                        }
+                        int r1, r2; float fac; ChromeOsc::prep (std::abs (f), rate, r1, r2, fac);
+                        o += r.oscW == 7 && r.cw != nullptr ? r.cw->value (r1, r2, fac, v.oPhase[k]) : CO.value (r.oscW == 8 ? 0 : r.oscW, r1, r2, fac, v.oPhase[k]);
                         v.oPhase[k] += f / rate; v.oPhase[k] -= std::floor (v.oPhase[k]);
                     }
                     o *= r.oscG;
+                    if (r.dType >= 0 && ! r.dPost) o = dsh[0].run (o, [dcu] (float x) { return curveRead (dcu, x); }) * r.dGain;
                 }
                 if (r.subG > 0)
                 {
@@ -2307,6 +2395,13 @@ private:
                     int r1, r2; float fac; ChromeOsc::prep (f, rate, r1, r2, fac);
                     o += r.subG * CO.value (0, r1, r2, fac, v.subPhase);
                     v.subPhase += f / rate; v.subPhase -= std::floor (v.subPhase);
+                }
+                if (r.nzBuf != nullptr)   // NOISE: the looped buffer (no detune reaches it)
+                {
+                    const float* z = r.nzBuf->data.getReadPointer (0); const int zl = r.nzBuf->data.getNumSamples();
+                    const int ip = (int) v.nzPos; const float fr = (float) (v.nzPos - ip); int i2 = ip + 1; if (i2 >= zl) i2 -= zl;
+                    o += r.nzG * (z[ip] + (z[i2] - z[ip]) * fr);
+                    v.nzPos += r.nzRate * r.nzBuf->sampleRate / rate; if (v.nzPos >= zl) v.nzPos -= zl;
                 }
                 l += o; rr += o;
             }
@@ -2351,6 +2446,7 @@ private:
                 l = v.filt.run (0, l) * r.fComp; rr = v.filt.run (1, rr) * r.fComp;
             }
             if (r.vtone > 0) { l = v.vt.run (0, l); rr = v.vt.run (1, rr); }
+            if (r.dType >= 0 && r.dPost) { auto cv = [dcu] (float x) { return curveRead (dcu, x); }; l = dsh[1].run (l, cv) * r.dGain; rr = dsh[2].run (rr, cv) * r.dGain; }
             if (r.shelfDb != 0) { l = v.shelf.run (0, l); rr = v.shelf.run (1, rr); }
 
             // level, choke fade, pan
