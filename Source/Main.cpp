@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.24.0 coloured cables on SEND / MASTER FX in the app (each is a small circuit of its own, up to 16 slots a board) and the app never
+//        lets macOS or the web view slow it down when its window is behind others (late notes, the screen's clock catching up) (engine 21)
 // 0.23.0 the circuit models (TUBE AMP, 不死鳥ブルース, Poko-chin) in the app: the screen describes its node graph (engine 20)
 // 0.22.0 SEND / MASTER FX LPF / HPF / BPF, TREMOLO and COMP in the app (engine 19)
 // 0.21.0 SEND / MASTER FX GRAIN and FLANGER in the app; the screen frees REVERB rooms it no longer uses (facetNatFree) (engine 18)
@@ -33,6 +35,7 @@
 
 #if JUCE_MAC
 bool facetInstallJsDialogs (void* peerView, bool autoOK);   // Source/MacBits.mm
+const char* facetKeepAwake (void* peerView);                  // Source/MacBits.mm (0.24.0)
 #endif
 
 namespace facet
@@ -428,7 +431,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.23.0',engine:20,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.24.0',engine:21,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -1054,6 +1057,8 @@ private:
         if (auto* peer = getPeer())
             supportDir().getChildFile ("boot.txt").appendText (juce::String ("dialogs ")
                 + (facetInstallJsDialogs (peer->getNativeHandle(), selfTest) ? "on" : "off") + "\n");
+        if (auto* peer = getPeer())
+            supportDir().getChildFile ("boot.txt").appendText (juce::String (facetKeepAwake (peer->getNativeHandle())) + "\n");
        #endif
         if (selfTest)
         {
