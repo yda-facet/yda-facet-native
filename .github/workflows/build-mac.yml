@@ -119,4 +119,4 @@ jobs:
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" YdaFacet01-mac.zip --latest \
             --title "Yda Facet 01 — app ${{ needs.check.outputs.app }} / screen v${{ needs.check.outputs.screen }}" \
-            --notes "Mac app (Intel + Apple Silicon, macOS 11+). Web screen v${{ needs.check.outputs.screen }} inside; the app also updates the screen by itself. Built on ${{ matrix.os }} from commit ${{ github.sha }}.
+            --notes "Mac app (Intel + Apple Silicon, macOS 11+). Web screen v${{ needs.check.outputs.screen }} inside; the app also updates the screen by itself. Built on ${{ matrix.os }} from commit ${{ github.sha }}."
