@@ -758,7 +758,7 @@ struct FxProc
         int kind = 0, bt = 0, os = 4, pOff = 0, nP = 0; std::vector<int> ins; float cur[5] {}; bool init = false, bqInit = false;
         Biquad bq; std::shared_ptr<const std::vector<float>> cu; Os4xShaper o4[2]; Os2xShaper o2[2]; CompKernel ck; std::vector<float> buf;
     };
-    std::vector<GNode> gn; std::vector<int> gOut, gMap; std::unique_ptr<std::atomic<float>[]> gT; int gTn = 0; Biquad gDc; std::vector<float> gIn;
+    std::vector<GNode> gn; std::vector<int> gOut, gMap; std::unique_ptr<std::atomic<float>[]> gT; int gTn = 0; Biquad gDc; bool gNoDc = false; std::vector<float> gIn;
 
     void init (int t, double rate)
     {
@@ -772,16 +772,16 @@ struct FxProc
     }
 };
 
-struct FxSlotPlan { FxProc* proc = nullptr; int type = 0; bool on = false; float m = 0, tail = 0; float p[5] {}; ConvInst* ir = nullptr; int src[9] {}; int nSrc = 0; };
+struct FxSlotPlan { FxProc* proc = nullptr; int type = 0; bool on = false; float m = 0, tail = 0; float p[5] {}; ConvInst* ir = nullptr; int src[17] {}; int nSrc = 0; };
 struct FxBoardRt { float inG = 1; juce::int64 quiet = 0; bool asleep = false; };
-struct FxBoardPlan { int id = -1; FxBoardRt* rt = nullptr; int nSlots = 0; FxSlotPlan s[8]; int nBays = 0; int bay[4][9] {}; int bayN[4] {}; float bayG = 1; };
+struct FxBoardPlan { int id = -1; FxBoardRt* rt = nullptr; int nSlots = 0; FxSlotPlan s[16]; int nBays = 0; int bay[4][17] {}; int bayN[4] {}; float bayG = 1; };
 struct FxPlan { bool on = true, kill = false; int nBoards = 0; FxBoardPlan b[8]; int gen = 0; bool hasM = false; FxBoardPlan m; };   // m: the MASTER FX board (app 0.19.0)
 
 //==============================================================================
 class FxHost
 {
 public:
-    static constexpr int maxBoards = 8, maxSlots = 8;
+    static constexpr int maxBoards = 8, maxSlots = 16;   // 16 since 0.24.0: a coloured cable is a slot of its own
 
     FxHost() { F1.init (ConvInst::N1); F2.init (ConvInst::N2); resetTrackBoards(); }
 
@@ -793,6 +793,7 @@ public:
             if (rate != sr) { procs.clear(); rooms.clear(); boardsRt.clear(); }
             sr = rate; mb = juce::jmax (64, maxBlock);
             for (auto& b : bufs) b.assign ((size_t) (2 * mb), 0.f);
+            for (auto& b : sbuf) b.assign ((size_t) (2 * mb), 0.f);
             gainBuf.assign ((size_t) mb, 0.f);
             clipDl[0].assign (512, 0.f); clipDl[1].assign (512, 0.f);
             act = FxPlan(); actOk = false; ret = 1; byp = 0; retPeak = 0; offSince = -1; retClosed = false;
@@ -849,12 +850,12 @@ public:
             for (int si = 0; si < B.nSlots; ++si)
             {
                 auto& P = B.s[si];
-                float* sL = bufs[3 + si].data(); float* sR = sL + mb;
+                float* sL = sbuf[si].data(); float* sR = sL + mb;
                 std::fill_n (sL, n, 0.f); std::fill_n (sR, n, 0.f);
                 for (int q = 0; q < P.nSrc; ++q)
                 {
                     const int s = P.src[q];
-                    const float* a = s < 0 ? iL : (s < si ? bufs[3 + s].data() : nullptr);
+                    const float* a = s < 0 ? iL : (s < si ? sbuf[s].data() : nullptr);
                     if (a == nullptr) continue;
                     juce::FloatVectorOperations::add (sL, a, n); juce::FloatVectorOperations::add (sR, a + mb, n);
                 }
@@ -867,7 +868,7 @@ public:
                 for (int q = 0; q < B.bayN[o]; ++q)
                 {
                     const int s = B.bay[o][q];
-                    const float* a = s < 0 ? iL : (s < B.nSlots ? bufs[3 + s].data() : nullptr);
+                    const float* a = s < 0 ? iL : (s < B.nSlots ? sbuf[s].data() : nullptr);
                     if (a == nullptr) continue;
                     juce::FloatVectorOperations::addWithMultiply (oL, a, B.bayG, n); juce::FloatVectorOperations::addWithMultiply (oR, a + mb, B.bayG, n);
                 }
@@ -927,12 +928,12 @@ public:
         for (int si = 0; si < B.nSlots; ++si)
         {
             auto& P = B.s[si];
-            float* sL = bufs[3 + si].data(); float* sR = sL + mb;
+            float* sL = sbuf[si].data(); float* sR = sL + mb;
             std::fill_n (sL, n, 0.f); std::fill_n (sR, n, 0.f);
             for (int q = 0; q < P.nSrc; ++q)
             {
                 const int s = P.src[q];
-                const float* a = s < 0 ? iL : (s < si ? bufs[3 + s].data() : nullptr);
+                const float* a = s < 0 ? iL : (s < si ? sbuf[s].data() : nullptr);
                 if (a == nullptr) continue;
                 juce::FloatVectorOperations::add (sL, a, n); juce::FloatVectorOperations::add (sR, a + mb, n);
             }
@@ -943,7 +944,7 @@ public:
             for (int q = 0; q < B.bayN[o]; ++q)
             {
                 const int s = B.bay[o][q];
-                const float* a = s < 0 ? iL : (s < B.nSlots ? bufs[3 + s].data() : nullptr);
+                const float* a = s < 0 ? iL : (s < B.nSlots ? sbuf[s].data() : nullptr);
                 if (a == nullptr) continue;
                 juce::FloatVectorOperations::addWithMultiply (L, a, B.bayG, n); juce::FloatVectorOperations::addWithMultiply (R, a + mb, B.bayG, n);
             }
@@ -1336,6 +1337,7 @@ private:
         for (int i = 0; i < off; ++i) f.gT[(size_t) i].store (0.f);
         f.gIn.assign ((size_t) (2 * mb), 0.f);
         f.gDc.set (2, 8, .5, sr);
+        f.gNoDc = g.hasProperty ("dc") && ! (bool) g["dc"];   // 0.24.0 a cable's chain has no DC blocker on the screen
         // remember where each node's targets come from (the description's order)
         f.gMap.assign ((size_t) N, 0); for (int j = 0; j < N; ++j) f.gMap[(size_t) j] = order[(size_t) j];
         return true;
@@ -1407,7 +1409,7 @@ private:
             const float* aL = s2 < 0 ? xL : f.gn[(size_t) s2].buf.data(); const float* aR = s2 < 0 ? xR : aL + M;
             juce::FloatVectorOperations::add (yL, aL, n); juce::FloatVectorOperations::add (yR, aR, n);
         }
-        for (int i = 0; i < n; ++i) { yL[i] = f.gDc.run (0, yL[i]); yR[i] = f.gDc.run (1, yR[i]); }   // the screen's DC blocker after every circuit model
+        if (! f.gNoDc) for (int i = 0; i < n; ++i) { yL[i] = f.gDc.run (0, yL[i]); yR[i] = f.gDc.run (1, yR[i]); }   // the screen's DC blocker after every circuit model (not after a cable)
     }
 
     void runFilter (FxProc& f, const float* xL, const float* xR, float* yL, float* yR, int n)
@@ -1535,7 +1537,7 @@ private:
                         auto& S = B.s[B.nSlots];
                         S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
                         if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
-                        if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 9) S.src[S.nSrc++] = (int) x;
+                        if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 17) S.src[S.nSrc++] = (int) x;
                         if (S.type >= 1 && S.type <= 12)
                         {
                             juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
@@ -1559,7 +1561,7 @@ private:
                     for (auto& ov : *os)
                     {
                         if (B.nBays >= 4) break;
-                        if (auto* a = ov.getArray()) for (auto& x : *a) if (B.bayN[B.nBays] < 9) B.bay[B.nBays][B.bayN[B.nBays]++] = (int) x;
+                        if (auto* a = ov.getArray()) for (auto& x : *a) if (B.bayN[B.nBays] < 17) B.bay[B.nBays][B.bayN[B.nBays]++] = (int) x;
                         ++B.nBays;
                     }
             };
@@ -1631,6 +1633,7 @@ private:
     FxPlan act; bool actOk = false;
     double sr = 48000; int mb = 512;
     std::vector<float> bufs[16];
+    std::vector<float> sbuf[maxSlots];   // one per slot of a board (0.24.0: own array, up to 16)
     std::vector<float> gainBuf = std::vector<float> (8192, 0.f);
     std::vector<float> clipDl[2]; int clipW = 0; Os2xShaper retOs[2];
     juce::int64 retQuiet = 0; bool retLive = true;
