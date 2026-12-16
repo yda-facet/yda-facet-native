@@ -813,8 +813,8 @@ public:
         build (v);
     }
 
-    int boardOf (int t) const { return t >= 0 && t < 32 ? trackBoard[t].load() : -1; }
-    void setTrackBoard (int t, int id) { if (t >= 0 && t < 32) trackBoard[t].store (id); }
+    int boardOf (int t) const { return t >= 0 && t < 64 ? trackBoard[t].load() : -1; }
+    void setTrackBoard (int t, int id) { if (t >= 0 && t < 64) trackBoard[t].store (id); }
 
     // audio thread: sends[t] (stereo, n) for each track that sent something this block; L/R: the mix before the master
     void render (const float* const* sendL, const float* const* sendR, const int* sendBoard, int nSend, float* L, float* R, int n, juce::int64 now)
@@ -1638,7 +1638,7 @@ private:
     std::vector<float> clipDl[2]; int clipW = 0; Os2xShaper retOs[2];
     juce::int64 retQuiet = 0; bool retLive = true;
     float ret = 1, byp = 0, retPeak = 0, closeTau = .05f; juce::int64 offSince = -1; bool retClosed = false;
-    std::atomic<int> trackBoard[32] {};
+    std::atomic<int> trackBoard[64] {};   // 0.28.0: 32–63 are the tracks' FX-lock lanes
 public:
     void resetTrackBoards() { for (auto& t : trackBoard) t.store (-1); }
 };
@@ -2285,7 +2285,10 @@ struct RecTake
 class NativeEngine final : public juce::AudioIODeviceCallback
 {
 public:
-    static constexpr int numTracks = 32;
+    // 0.28.0 64: track i + 32 is track i's FX-lock lane (notes that go 100 % into the SEND board, through their own insert and strip,
+    // like the screen's second path padVF). A lane and its track choke, release and take the XY pad together.
+    static constexpr int numTracks = 64;
+    static int sibling (int t) { return t < 32 ? t + 32 : t - 32; }
 
     NativeEngine()
     {
@@ -2615,8 +2618,11 @@ private:
         {
             const auto& e = pmRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
             if (e.track < 0 || e.track >= numTracks) continue;
-            auto& t = tracks[e.track];
-            t.pmT[0] = e.b; t.pmT[1] = e.vd; t.pmT[2] = e.vhz; t.pmT[3] = e.td; t.pmT[4] = e.cd; t.pmVtau = juce::jmax (.005f, e.vtau); t.pmOn = true;
+            for (int tt : { e.track, sibling (e.track) })
+            {
+                auto& t = tracks[tt];
+                t.pmT[0] = e.b; t.pmT[1] = e.vd; t.pmT[2] = e.vhz; t.pmT[3] = e.td; t.pmT[4] = e.cd; t.pmVtau = juce::jmax (.005f, e.vtau); t.pmOn = true;
+            }
         }
         pmFifo.finishedRead (n1 + n2);
 
@@ -2629,6 +2635,7 @@ private:
             if (e.nid == -1) { if (t.nChk < 8) t.chkAt[t.nChk++] = at; continue; }   // a CHOKE GROUP hit the screen played: the track's last note stops (at its moment)
             bool hit = false;
             for (auto& v : t.voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
+            for (auto& v : tracks[sibling (e.track)].voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
             if (! hit && t.nRel < 8) { t.relAt[t.nRel] = at; t.relId[t.nRel] = e.nid; ++t.nRel; }
         }
         relFifo.finishedRead (n1 + n2);
@@ -2791,8 +2798,9 @@ private:
         if (t.bake != nullptr && t.bake->state == 3) return;   // the recorded take already holds this note
         // choke: the previous note of this track fades out quickly when this one starts
         if (r.chokeOld)
-            for (auto& v : t.voices)
-                if (v.active && v.startSample <= at && v.killAt < 0) kill (v, at, r.chokeTau, rate);
+            for (auto* tv : { &t, &tracks[sibling (r.track)] })
+                for (auto& v : tv->voices)
+                    if (v.active && v.startSample <= at && v.killAt < 0) kill (v, at, r.chokeTau, rate);
         // voice cap: the oldest tail fades out fast
         int count = 0; Voice* oldest = nullptr;
         for (auto& v : t.voices) if (v.active && v.killAt < 0) { ++count; if (! oldest || v.startSample < oldest->startSample) oldest = &v; }
@@ -2806,7 +2814,7 @@ private:
         v = Voice();
         v.active = true; v.rc = r;
         v.slot = (int) (slot - t.voices);
-        if (r.chkMask != 0) for (int j = 0; j < numTracks && j < 32; ++j) if (j != r.track && ((r.chkMask >> j) & 1u)) chokeLast (tracks[j], at, rate);
+        if (r.chkMask != 0) for (int j = 0; j < 32; ++j) if (j != r.track % 32 && ((r.chkMask >> j) & 1u)) chokeLast (tracks[j], tracks[j + 32], at, rate);
         if (r.nid > 0)   // a key-up that came before the note started
             for (int k = 0; k < t.nRel; ++k) if (t.relId[k] == r.nid) { v.relAbs = t.relAt[k]; t.relAt[k] = t.relAt[t.nRel - 1]; t.relId[k] = t.relId[t.nRel - 1]; --t.nRel; break; }
         if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
@@ -2848,14 +2856,17 @@ private:
     }
 
     // CHOKE GROUP: the track's most recent note that is still sounding stops fast (the screen's killVoice: 6 ms)
-    static void chokeLast (Track& t, juce::int64 at, double rate)
+    // the last note of a track and its FX-lock lane (0.28.0: the two together)
+    static void chokeLast (Track& t, Track& lane, juce::int64 at, double rate)
     {
         Voice* last = nullptr;
-        for (auto& v : t.voices) if (v.active && v.killAt < 0 && v.startSample <= at && (last == nullptr || v.startSample > last->startSample)) last = &v;
+        for (auto* tv : { &t, &lane })
+            for (auto& v : tv->voices) if (v.active && v.killAt < 0 && v.startSample <= at && (last == nullptr || v.startSample > last->startSample)) last = &v;
         if (last == nullptr) return;
         // 0.26.0 a shaped CHOP slice is 5 voices that start together (one per band): the last note is all of them
         const juce::int64 st = last->startSample;
-        for (auto& v : t.voices) if (v.active && v.killAt < 0 && v.startSample == st) kill (v, at, .006f, rate);
+        for (auto* tv : { &t, &lane })
+            for (auto& v : tv->voices) if (v.active && v.killAt < 0 && v.startSample == st) kill (v, at, .006f, rate);
     }
 
     // the screen's td-ladder, sample for sample: its resonance eases below self-oscillation after 120 ms of silent input
@@ -2901,7 +2912,7 @@ private:
         for (auto& t : tracks)
         {
             int keep = 0;
-            for (int k = 0; k < t.nChk; ++k) { if (t.chkAt[k] < sampleNow + n) chokeLast (t, t.chkAt[k], rate); else t.chkAt[keep++] = t.chkAt[k]; }
+            for (int k = 0; k < t.nChk; ++k) { if (t.chkAt[k] < sampleNow + n) chokeLast (t, tracks[sibling ((int) (&t - tracks))], t.chkAt[k], rate); else t.chkAt[keep++] = t.chkAt[k]; }
             t.nChk = keep;
         }
     }
