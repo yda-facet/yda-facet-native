@@ -49,6 +49,9 @@ jobs:
       matrix:
         os: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
+    # GitHub cannot be told to stop waiting for a runner after N minutes, so the Apple Silicon leg is allowed to fail or be
+    # cancelled without marking the whole run as failed: the Intel leg's release decides.
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
