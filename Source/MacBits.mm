@@ -7,6 +7,7 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static bool facetAutoOK = false;   // self-test: answer "OK" without showing anything
 
@@ -84,4 +85,27 @@ bool facetInstallJsDialogs (void* peerView, bool autoOK)
     [wk setUIDelegate: delegate];
     [delegate release];
     return [delegate respondsToSelector: @selector (webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:)];
+}
+
+// 0.24.0 keep the music on time when the window is behind other windows or the Mac is idle.
+// (1) App Nap: macOS slows the timers of an app it thinks nobody is watching; an instrument is always "watched".
+// (2) The web view itself slows a page whose window is hidden or covered (its timers run up to ~1 s late, which made the
+//     screen's clock catch up 100 times in a minute and its notes late); from macOS 14 that can be switched off.
+// Returns a short note for boot.txt.
+const char* facetKeepAwake (void* peerView)
+{
+    static id activity = nil;
+    if (activity == nil)
+        activity = [[[NSProcessInfo processInfo] beginActivityWithOptions: (NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                                                                    reason: @"Playing music"] retain];
+    WKWebView* wk = facetFindWebView ((NSView*) peerView);
+    if (wk == nil) return "awake; web view not found";
+    WKPreferences* pr = [[wk configuration] preferences];
+    SEL sel = NSSelectorFromString (@"setInactiveSchedulingPolicy:");
+    if (pr != nil && [pr respondsToSelector: sel])
+    {
+        ((void (*) (id, SEL, NSInteger)) objc_msgSend) (pr, sel, (NSInteger) 2);   // WKInactiveSchedulingPolicyNone
+        return "awake; web view never throttled";
+    }
+    return "awake; web view policy not available (macOS 13 or older)";
 }
