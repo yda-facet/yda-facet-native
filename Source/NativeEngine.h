@@ -2815,7 +2815,7 @@ private:
             }
             v.stereo = b.data.getNumChannels() > 1;
         }
-        for (int x = 0; x < r.nXf; ++x) { v.xfc[x] = r.xf[x].fStart > 0 ? r.xf[x].fStart : r.xf[x].fc; if (r.xf[x].type < 8) v.xbq[x].set (r.xf[x].type, v.xfc[x], r.xf[x].q, rate); else v.stereo = true; }
+        for (int x = 0; x < r.nXf; ++x) { v.xfc[x] = r.xf[x].fStart > 0 ? r.xf[x].fStart : r.xf[x].fc; if (r.xf[x].type < 8) v.xbq[x].set (r.xf[x].type, v.xfc[x], r.xf[x].q, rate); else if (r.xf[x].type >= 16) v.xbq[x].set (r.xf[x].type - 16, v.xfc[x], r.xf[x].q, rate); else v.stereo = true; }
         if (r.ldMode >= 0) v.stereo = true;   // the ladder worklet always gives 2 channels, so the panner treats the note as stereo
         v.pan0 = r.pan; panGains (v, r.pan);
         for (auto& L : v.rc.lfo) if (L.d > 0 && L.kind == 0) ChromeOsc::prep (L.f, rate, L.r1, L.r2, L.fac);
@@ -2835,7 +2835,10 @@ private:
     {
         Voice* last = nullptr;
         for (auto& v : t.voices) if (v.active && v.killAt < 0 && v.startSample <= at && (last == nullptr || v.startSample > last->startSample)) last = &v;
-        if (last != nullptr) kill (*last, at, .006f, rate);
+        if (last == nullptr) return;
+        // 0.26.0 a shaped CHOP slice is 5 voices that start together (one per band): the last note is all of them
+        const juce::int64 st = last->startSample;
+        for (auto& v : t.voices) if (v.active && v.killAt < 0 && v.startSample == st) kill (v, at, .006f, rate);
     }
 
     // the screen's td-ladder, sample for sample: its resonance eases below self-oscillation after 120 ms of silent input
@@ -3332,6 +3335,9 @@ private:
                 }
             }
 
+            // 0.26.0 a CHOP SHAPE band's filters run before the envelope, like the screen's bandPlay (types 17 LP / 18 HP)
+            for (int x = 0; x < r.nXf; ++x) if (r.xf[x].type >= 16) { l = v.xbq[x].run (0, l); rr = v.xbq[x].run (1, rr); }
+
             // amp envelope (browser automation shapes)
             if (fadeS >= 0 && age >= fadeS) v.env += (0.f - v.env) * fdCoef;   // a slice's end (it overrides the envelope, like the later automation event)
             else if (r.useEnv)
@@ -3370,6 +3376,7 @@ private:
             for (int x = 0; x < r.nXf; ++x)   // stacked filters: their own envelope, no LFO
             {
                 const auto& X = r.xf[x];
+                if (X.type >= 16) continue;   // a band filter: already run before the envelope
                 if (X.fStart > 0 && age + v.lat >= (juce::int64) (.002 * rate) && (age & 7) == 0)
                 {
                     v.xfc[x] += (X.fc - v.xfc[x]) * (1.0 - std::pow (std::exp (-1.0 / (juce::jmax (.005f, X.fTau) * rate)), 8.0));
