@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.28.0 FX-lock notes in the app: track i + 32 is track i's lane (all into the SEND board, its own insert / strip); 64 tracks; the EQ
+//        band solo is a band-pass the screen adds to the insert EQ (engine 25)
 // 0.27.0 one output for everything: the app's sound follows the Mac's sound output (Bluetooth headphones connecting, etc.) or the
 //        device picked on the screen (facetNatOut), so the app and the screen never play from two places (engine 24)
 // 0.26.0 CHOP SHAPE in the app: a shaped slice comes as 5 voices (one per band, each from its own point on the cut); a CHOKE GROUP
@@ -436,7 +438,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.27.0',engine:24,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.28.0',engine:25,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
