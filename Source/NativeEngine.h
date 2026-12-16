@@ -2329,6 +2329,23 @@ public:
         running = false;
     }
 
+    // 0.27.0 the output: a device name, or "" = whatever the Mac's sound output is set to (followed when it changes,
+    // e.g. Bluetooth headphones connecting). Returns true when the device changed.
+    bool applyOutput (const juce::String& want)
+    {
+        if (! running) return false;
+        auto* t = device.getCurrentDeviceTypeObject(); if (t == nullptr) return false;
+        t->scanForDevices();
+        const auto names = t->getDeviceNames (false);
+        juce::String target = want;
+        if (target.isEmpty() || ! names.contains (target)) { const int di = t->getDefaultDeviceIndex (false); if (di >= 0 && di < names.size()) target = names[di]; }
+        auto setup = device.getAudioDeviceSetup();
+        if (target.isEmpty() || setup.outputDeviceName == target) return false;
+        setup.outputDeviceName = target; setup.inputDeviceName = {}; setup.useDefaultOutputChannels = true; setup.useDefaultInputChannels = true;
+        return device.setAudioDeviceSetup (setup, true).isEmpty();
+    }
+    juce::String outputName() { if (auto* d = device.getCurrentAudioDevice()) return d->getName(); return {}; }
+
     bool isRunning() const { return running; }
     double getSampleRate() const { return sr.load(); }
     double latencyMs() const { return latMs.load(); }
