@@ -41,7 +41,7 @@ jobs:
   mac:
     needs: check
     if: needs.check.outputs.build == 'true'
-    runs-on: macos-15-intel   # Intel Mac runner (Apple Silicon runners were not available); still builds for both
+    runs-on: macos-15   # Apple Silicon Mac runner (shorter queue); still builds for both Intel and Apple Silicon
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/_deps
-          key: juce-9.0.6-${{ runner.os }}
+          key: juce-9.0.6-${{ runner.os }}-${{ runner.arch }}
 
       - name: App icon (Resources/icon.svg drawn by the Mac's Chrome)
         continue-on-error: true
