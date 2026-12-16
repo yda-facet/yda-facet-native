@@ -81,8 +81,8 @@ struct Recipe
     XFilt xf[4]; int nXf = 0;   // CHOKE GROUP (0.23.0): this note cuts the last note of these other tracks
     int nid = 0;                  // KEY (engine 14): the note's id, so a key-up can release it (0: not released from outside)
     // shapers
-    int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k
-    int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k
+    int drvK = 0; float drvGain = 1;     // DRIVE: tanh(K x)/tanh(K), K = 1 + 2k   (−1 = on under one step: K = 1, engine 22)
+    int foldK = 0; float foldGain = 1;   // FOLD: sin(x g π/2), g = 1 + 0.35k      (−1 = on under one step: g = 1, engine 22)
     int crushBits = 0; float crushGain = 1;
     // filter
     int ftype = 0;                // 0 none, 1 LP, 2 HP, 3 BP
@@ -2794,7 +2794,7 @@ private:
             for (int k = 0; k < t.nRel; ++k) if (t.relId[k] == r.nid) { v.relAbs = t.relAt[k]; t.relAt[k] = t.relAt[t.nRel - 1]; t.relId[k] = t.relId[t.nRel - 1]; --t.nRel; break; }
         if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
         if (r.dType >= 0) { auto& D = t.dirt[(size_t) v.slot]; for (auto& o : D.sh) o = Os2xShaper(); dirtCurve (D.cu, r.dType, r.dDrv); }
-        v.lat = (r.drvK > 0 || r.foldK > 0) ? 128 : 0;
+        v.lat = (r.drvK != 0 || r.foldK != 0) ? 128 : 0;
         v.startSample = at + v.lat;
         for (int k = 0; k < juce::jmin (8, r.nOsc); ++k) v.oPhase[k] = r.oPh[k];
         if (r.drC != 0) ChromeOsc::prep (r.drHz, rate, v.dr1, v.dr2, v.drFac);
@@ -3149,8 +3149,8 @@ private:
 
     static inline float shape (const Recipe& r, float x)
     {
-        if (r.drvK > 0)  { const float K = (float) (1 + r.drvK * 2); x = std::tanh (K * juce::jlimit (-1.f, 1.f, x)) / std::tanh (K) * r.drvGain; }
-        if (r.foldK > 0) { const float g = 1.f + r.foldK * .35f; x = std::sin (juce::jlimit (-1.f, 1.f, x) * g * juce::MathConstants<float>::halfPi) * r.foldGain; }
+        if (r.drvK != 0) { const float K = (float) (1 + juce::jmax (0, r.drvK) * 2); x = std::tanh (K * juce::jlimit (-1.f, 1.f, x)) / std::tanh (K) * r.drvGain; }
+        if (r.foldK != 0) { const float g = 1.f + juce::jmax (0, r.foldK) * .35f; x = std::sin (juce::jlimit (-1.f, 1.f, x) * g * juce::MathConstants<float>::halfPi) * r.foldGain; }
         if (r.crushBits > 0)
         {
             const float Lq = std::pow (2.f, (float) (r.crushBits - 1));
