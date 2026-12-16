@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.27.0 one output for everything: the app's sound follows the Mac's sound output (Bluetooth headphones connecting, etc.) or the
+//        device picked on the screen (facetNatOut), so the app and the screen never play from two places (engine 24)
 // 0.26.0 CHOP SHAPE in the app: a shaped slice comes as 5 voices (one per band, each from its own point on the cut); a CHOKE GROUP
 //        cut stops all voices of the last note (engine 23)
 // 0.25.0 a DRIVE / FOLD turned up less than one step plays in the app too (the screen's gentlest curve, sent as −1) (engine 22)
@@ -434,7 +436,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.26.0',engine:23,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.27.0',engine:24,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -555,7 +557,7 @@ public:
             const bool ok = engine->start (err, v.hasProperty ("buf") ? (int) v["buf"] : 256);
             o->setProperty ("on", ok);
             o->setProperty ("err", err);
-            if (ok) startTimer (33);   // 30 Hz: the master meter; the stats every 15th tick
+            if (ok) { engine->applyOutput (wantOut); startTimer (33); }   // 30 Hz: the master meter; the stats every 15th tick
         }
         else
         {
@@ -571,6 +573,7 @@ public:
         }
         o->setProperty ("cores", (int) std::thread::hardware_concurrency());
         if (emit) emit ("facetNatState", juce::var (o));
+        emitOut();
     }
 
     void onSample (const juce::var& v)
@@ -823,6 +826,22 @@ public:
 
     void onClock (const juce::var& v) { if (engine != nullptr) engine->setClockOffset ((double) v["off"]); }
 
+    // facetNatOut {name}: where the app's sound goes ("" = the Mac's sound output, followed when it changes). 0.27.0
+    void onOut (const juce::var& v)
+    {
+        wantOut = v["name"].toString();
+        if (engine != nullptr) engine->applyOutput (wantOut);
+        emitOut();
+    }
+    void emitOut()
+    {
+        if (engine == nullptr || ! emit) return;
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("name", engine->outputName()); o->setProperty ("want", wantOut);
+        o->setProperty ("lat", engine->latencyMs()); o->setProperty ("sr", engine->getSampleRate());
+        emit ("facetNatOut", juce::var (o));
+    }
+
 private:
     void timerCallback() override
     {
@@ -838,6 +857,7 @@ private:
                 emit ("facetNatMeter", juce::var (m));
             }
         }
+        if (++outTick >= 45) { outTick = 0; if (engine->applyOutput (wantOut)) emitOut(); }   // every 1.5 s: did the Mac's output change?
         engine->recTopUp();
         if (engine->recDone())   // the take goes back: ~1.4 s of audio per tick (about 40 s of take per second)
         {
@@ -872,7 +892,7 @@ private:
         emit ("facetNatStat", juce::var (o));
     }
 
-    int tick = 0; bool meterLive = false; bool recSending = false; int recPiece = 0;
+    int tick = 0, outTick = 0; juce::String wantOut; bool meterLive = false; bool recSending = false; int recPiece = 0;
     struct Part { int ch = 1, len = 0; double sr = 48000; juce::MemoryBlock bytes; void reset() { bytes.reset(); } };
     std::unique_ptr<facet::NativeEngine> engine;
     std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
@@ -919,6 +939,10 @@ public:
                      .withEventListener ("facetNatClock",  [this] (juce::var v) { nat.onClock (v); })
                      .withEventListener ("facetNatFx",     [this] (juce::var v) { nat.onFx (v); })
                      .withEventListener ("facetNatMaster", [this] (juce::var v) { nat.onMaster (v); })
+                     .withEventListener ("facetNatOut", [this] (juce::var v) { nat.onOut (v); })
+                     .withEventListener ("facetNatOpenSound", [] (juce::var)   // OUTPUT: open the Mac's sound settings (0.27.0)
+                         { if (! juce::URL ("x-apple.systempreferences:com.apple.Sound-Settings.extension").launchInDefaultBrowser())
+                               juce::URL ("x-apple.systempreferences:com.apple.preference.sound").launchInDefaultBrowser(); })
                      .withEventListener ("facetNatRec",    [this] (juce::var v) { nat.onRec (v); })
                      .withEventListener ("facetNatFree",   [this] (juce::var v) { nat.onFree (v); })
                      .withEventListener ("facetNatCurve",  [this] (juce::var v) { nat.onCurve (v); })
