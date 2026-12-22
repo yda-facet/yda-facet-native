@@ -208,6 +208,7 @@ int main (int argc, char** argv)
             if (js["clicks"].isObject()) eng.clickVar (js["clicks"]);
         }
         std::vector<int> tk; if (auto* a = js["taps"].getArray()) { for (auto& x : *a) tk.push_back ((int) x); eng.setTaps (tk, true); }
+        if (auto* a = js["xys"].getArray()) for (auto& x : *a) eng.setXy (x, [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (js.hasProperty ("fx")) eng.setFx (js["fx"], [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (auto* eqs = js["eq"].getArray())
             for (auto& q : *eqs)
@@ -219,6 +220,8 @@ int main (int argc, char** argv)
                 if (auto* c = q["cmp"].getArray(); c != nullptr && c->size() >= 5) { e.cmp = true; e.cth = (float) (double) (*c)[0]; e.cra = (float) (double) (*c)[1]; e.cat = (float) (double) (*c)[2]; e.cre = (float) (double) (*c)[3]; e.cmk = (float) (double) (*c)[4]; }
                 eng.setEq ((int) q["i"], e);
             }
+        if (auto* dk = js["ducks"].getArray())
+            for (auto& d : *dk) eng.pushDuck ({ (int) d[0], (double) d[1], (float) (double) d[2] });
         if (auto* dks = js["dks"].getArray())
             for (auto& d : *dks) eng.pushDk ({ (int) d[0], (double) d[1], (float) (double) d[2], (float) (double) d[3] });
         if (auto* pm = js["pm"].getArray())
@@ -287,7 +290,10 @@ int main (int argc, char** argv)
         const bool doRec = js["rec"].isArray();
         const double rS = doRec ? (double) js["rec"][0] : 0, rA = doRec ? (double) js["rec"][1] : 0, rE = doRec ? (double) js["rec"][2] : 0;
         bool asked = false, stopped = false;
-        eng.renderOffline (rate, 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out, [&] (int pos)
+        // FACET_BENCH=1: average / worst share of a 512-sample block spent on each part; FACET_FTZ=1: tiny numbers count as zero
+        const bool bench = juce::SystemStats::getEnvironmentVariable ("FACET_BENCH", {}).isNotEmpty();
+        std::unique_ptr<juce::ScopedNoDenormals> ftz; if (juce::SystemStats::getEnvironmentVariable ("FACET_FTZ", {}).isNotEmpty()) ftz = std::make_unique<juce::ScopedNoDenormals>();
+        eng.renderOffline (rate, bench ? 512 : 256, (int) (juce::String (argv[4]).getDoubleValue() * rate), out, [&] (int pos)
         {
             if (! doRec) return;
             const double ms = pos * 1000.0 / rate;
@@ -295,6 +301,12 @@ int main (int argc, char** argv)
             if (asked && ! stopped && ms >= rE) { eng.recStop(); stopped = true; }
             eng.recTopUp();
         });
+        if (bench)
+        {
+            static const char* nm[] { "notes", "tracks", "send", "master", "all" };
+            for (int k = 0; k < 5; ++k) std::cout << nm[k] << " " << juce::roundToInt (eng.prof.avg[k].load() * 1000) / 10.0 << "/" << juce::roundToInt (eng.prof.top[k].load() * 100) << "%  ";
+            std::cout << "over " << eng.prof.over.load() << " near " << eng.prof.near.load() << std::endl;
+        }
         if (doRec)
         {
             juce::MemoryOutputStream ro; const auto F = eng.recFrames();
