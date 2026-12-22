@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.31.0 the last sounds of the screen: a swapped / JAM sound with a strip of its own (its own lane, 128 tracks), CHOP SHAPE with drive, ACID
+//        or a synth (5 bands inside one note), the metronome, the SCRATCH window, and the DJ headphone cue on a second output (engine 28)
 // 0.30.0 the DJ decks play in the app (facetNatDeck), EVOLVE's one-shots / tape stop / backspin too (facetNatShot), and a SEND cable
 //        back into the strip (engine 27)
 // 0.29.0 XY FX in the app: the XY pads' effects (ECHO, REVERB, LPF, HPF, FLANGER, CRUSH, GATE) on the SEND return and the FORGE bus,
@@ -442,7 +444,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.30.0',engine:27,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.31.0',engine:28,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -538,6 +540,7 @@ static const char* userScript = R"JS(
 //   facetNatMaster {eq, peq, flt, bc, sg, glue, iso, sf, mg, soft}  the master path (see setMasterDesc)
 //   facetNatXy {b, w, dry, u}  the XY FX on the SEND return (b 0), the FORGE bus (b 1) or a DJ deck (b 2–5, engine 27) (engine 26, see setXy)
 //   facetNatDeck {d, c, p}  a DJ deck's commands and strip;  facetNatShot {k, w, id, g, dur}  a one-shot on the FORGE bus (engine 27)
+//   facetNatPlate {c}  the SCRATCH window;  facetNatClick {c}  the metronome;  facetNatCue {dev, mix}  the DJ headphone cue on a second output (engine 28)
 //   facetNatCurve {k, d}       a wave-shaper curve for the circuit models (float32, base64), sent once
 //   facetNatFree {ids:[…]}     samples the screen no longer uses (old REVERB rooms) are dropped
 //   facetNatRec {on, w}         LIVE REC from browser time w / stop → facetNatRecData {i, n, sr, frames, dropped, d} (int16 stereo, base64, in pieces)
@@ -693,6 +696,8 @@ public:
                         X.type = (int) F (o); X.fc = (float) F (o + 1); X.fStart = (float) F (o + 2); X.fTau = (float) F (o + 3); X.q = (float) F (o + 4); X.comp = (float) F (o + 5); X.res = (float) F (o + 6); X.drive = (float) F (o + 7);
                         r.nXf = x + 1;
                     }
+                    const int o = g + 18 + 8 * (int) F (g + 17);   // CHOP SHAPE (0.31.0): [5, start of each band in seconds]
+                    if ((int) a->size() >= o + 6 && (int) F (o) == 5) { r.nBd = 5; for (int k = 0; k < 5; ++k) r.bdS[k] = F (o + 1 + k); }
                 }   // XY PAD / MOD
                 }
                 engine->push (r);
@@ -844,6 +849,30 @@ public:
     void onDeck (const juce::var& v) { if (engine != nullptr) engine->deckVar (v, bufOf()); }   // v0.30.0 facetNatDeck
     void onShot (const juce::var& v) { if (engine != nullptr) engine->shotVar (v, bufOf()); }   // v0.30.0 facetNatShot
 
+    void onPlate (const juce::var& v) { if (engine != nullptr) engine->plateVar (v, bufOf()); }   // v0.31.0 facetNatPlate
+    void onClick (const juce::var& v) { if (engine != nullptr) engine->clickVar (v); }              // v0.31.0 facetNatClick
+    // v0.31.0 facetNatCue {dev?, mix:[decks, master, level]?, list?}: the DJ headphone cue on a second output → facetNatCueState {dev, err, list}
+    void onCue (const juce::var& v)
+    {
+        if (engine == nullptr) return;
+        if (auto* m = v["mix"].getArray(); m != nullptr && m->size() >= 3) engine->setCueMix ((float) (double) (*m)[0], (float) (double) (*m)[1], (float) (double) (*m)[2]);
+        juce::String err; const auto n = v["dev"].toString();
+        if (v.hasProperty ("dev") && n != engine->cue.want)
+        {
+            if (n.isNotEmpty() && n == engine->outputName()) { engine->cue.close(); err = "same"; }
+            else err = engine->isRunning() ? engine->cue.open (n) : juce::String ("off");
+        }
+        if (v.hasProperty ("dev") || (bool) v["list"]) emitCue (err);
+    }
+    void emitCue (const juce::String& err)
+    {
+        if (! emit) return;
+        auto* o = new juce::DynamicObject(); juce::Array<juce::var> l; const auto mainOut = engine->outputName();
+        for (auto& n : engine->outputNames()) if (n != mainOut) l.add (n);
+        o->setProperty ("dev", engine->cue.want); o->setProperty ("err", err); o->setProperty ("list", l);
+        emit ("facetNatCueState", juce::var (o));
+    }
+
     void onPing (const juce::var& v)
     {
         auto* o = new juce::DynamicObject();
@@ -885,7 +914,8 @@ private:
                 emit ("facetNatMeter", juce::var (m));
             }
         }
-        if (++outTick >= 45) { outTick = 0; if (engine->applyOutput (wantOut)) emitOut(); }   // every 1.5 s: did the Mac's output change?
+        if (++outTick >= 45) { outTick = 0; if (engine->applyOutput (wantOut)) emitOut();
+            if (engine->cue.want.isNotEmpty() && (! engine->cue.ok (engine->cue.want) || engine->cue.want == engine->outputName())) { engine->cue.close(); emitCue ("gone"); } }   // every 1.5 s: did the Mac's output change?
         engine->recTopUp();
         if (engine->recDone())   // the take goes back: ~1.4 s of audio per tick (about 40 s of take per second)
         {
@@ -970,6 +1000,9 @@ public:
                      .withEventListener ("facetNatXy", [this] (juce::var v) { nat.onXy (v); })
                      .withEventListener ("facetNatDeck", [this] (juce::var v) { nat.onDeck (v); })
                      .withEventListener ("facetNatShot", [this] (juce::var v) { nat.onShot (v); })
+                     .withEventListener ("facetNatPlate", [this] (juce::var v) { nat.onPlate (v); })
+                     .withEventListener ("facetNatClick", [this] (juce::var v) { nat.onClick (v); })
+                     .withEventListener ("facetNatCue", [this] (juce::var v) { nat.onCue (v); })
                      .withEventListener ("facetNatOut", [this] (juce::var v) { nat.onOut (v); })
                      .withEventListener ("facetNatOpenSound", [] (juce::var)   // OUTPUT: open the Mac's sound settings (0.27.0)
                          { if (! juce::URL ("x-apple.systempreferences:com.apple.Sound-Settings.extension").launchInDefaultBrowser())
