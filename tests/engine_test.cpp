@@ -42,6 +42,35 @@ int main (int argc, char** argv)
         juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
         return 0;
     }
+    // --cue <seconds> <out.f32> <main rate> <cue rate> <drift ppm>: the headphone ring between two devices whose clocks differ
+    if (argc >= 7 && juce::String (argv[1]) == "--cue")
+    {
+        const double secs = juce::String (argv[2]).getDoubleValue(), ra = juce::String (argv[4]).getDoubleValue(), rb = juce::String (argv[5]).getDoubleValue(), dr = 1 + juce::String (argv[6]).getDoubleValue() * 1e-6;
+        facet::CueRing q; q.inRate.store (ra); double ta = 0, tb = .003; juce::int64 i = 0; std::vector<float> x (512), y (512), l (512), r (512); juce::MemoryOutputStream mo;
+        while (tb < secs)
+        {
+            if (ta <= tb) { for (int k = 0; k < 256; ++k, ++i) x[(size_t) k] = y[(size_t) k] = (float) std::sin (juce::MathConstants<double>::twoPi * 440 * (double) i / ra); q.write (x.data(), y.data(), 256); ta += 256 / ra; }
+            else { q.read (l.data(), r.data(), 512, rb); for (int k = 0; k < 512; ++k) { mo.write (&l[(size_t) k], 4); mo.write (&r[(size_t) k], 4); } tb += 512 / (rb * dr); }
+        }
+        juce::File (argv[3]).replaceWithData (mo.getData(), mo.getDataSize()); std::cout << "restarts " << q.restarts << " fill " << q.fill << std::endl; return 0;
+    }
+    // --plate <desc.json {buffers, plate, clicks}> <seconds> <out.f32>: the SCRATCH window and the metronome alone (0.31.0), times in ms from 0
+    if (argc >= 5 && juce::String (argv[1]) == "--plate")
+    {
+        auto js = juce::JSON::parse (juce::File (argv[2])); facet::SampleBuf sb; const auto& b = js["buffers"][0];
+        juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb); const int len = b["len"]; sb.sampleRate = b["sr"]; sb.data.setSize (2, len);
+        for (int c = 0; c < 2; ++c) sb.data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
+        auto engP = std::make_unique<facet::NativeEngine>(); auto P = std::make_unique<facet::PlateBox>(); facet::ClickBox C; P->prepare (48000); C.prepare (48000);
+        for (auto& e : *js["plate"].getArray()) { facet::DeckCmd c; c.t = (int) e[0]; c.whenMs = (double) e[1]; c.a = (double) e[2]; c.on = (int) e[4] != 0; if (c.t == 0) c.buf = &sb; P->push (c); }
+        for (auto& e : *js["clicks"].getArray()) C.push ({ (double) e[0], (int) e[1] != 0 });
+        auto ts = [] (double ms) { return (juce::int64) std::llround (ms * 48.0); }; const int B = 256, N = (int) (juce::String (argv[3]).getDoubleValue() * 48000); juce::MemoryOutputStream mo;
+        for (int p = 0; p < N; p += B)
+        {
+            float L[256] {}, R[256] {}; P->poll (ts); C.poll (p, ts); P->add (L, R, B, p); C.add (L, R, B, p);
+            for (int i = 0; i < B; ++i) { mo.write (&L[i], 4); mo.write (&R[i], 4); }
+        }
+        juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize()); return 0;
+    }
     // --deck <desc.json> <seconds> <out.f32>: the DJ decks (and one-shots) alone; desc.json {buffers, ev:[facetNatDeck…], xy:[facetNatXy…]}, times in ms from 0
     if (argc >= 5 && juce::String (argv[1]) == "--deck")
     {
@@ -158,7 +187,7 @@ int main (int argc, char** argv)
             for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
             bufs[(int) b["id"]] = std::move (sb);
         }
-        facet::NativeEngine eng;
+        auto engP = std::make_unique<facet::NativeEngine>(); auto& eng = *engP;
         if (auto h = juce::SystemStats::getEnvironmentVariable ("FACET_HELPERS", {}); h.isNotEmpty()) eng.setForceHelpers (h.getIntValue());
         for (auto& t : *js["tracks"].getArray())
             eng.setTrack ((int) t[0], (float) (double) t[1], (float) (double) t[2],
@@ -175,6 +204,8 @@ int main (int argc, char** argv)
             if (js["master"].isObject()) eng.setMasterDesc (js["master"], gb);
             if (auto* a = js["decks"].getArray()) for (auto& x : *a) eng.deckVar (x, gb);
             if (auto* a = js["shots"].getArray()) for (auto& x : *a) eng.shotVar (x, gb);
+            if (js["plate"].isObject()) eng.plateVar (js["plate"], gb);
+            if (js["clicks"].isObject()) eng.clickVar (js["clicks"]);
         }
         if (js.hasProperty ("fx")) eng.setFx (js["fx"], [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (auto* eqs = js["eq"].getArray())
@@ -244,6 +275,8 @@ int main (int argc, char** argv)
                         X.type = (int) F (o); X.fc = (float) F (o + 1); X.fStart = (float) F (o + 2); X.fTau = (float) F (o + 3); X.q = (float) F (o + 4); X.comp = (float) F (o + 5); X.res = (float) F (o + 6); X.drive = (float) F (o + 7);
                         r.nXf = x + 1;
                     }
+                    const int o = g + 18 + 8 * (int) F (g + 17);   // CHOP SHAPE (0.31.0): [5, start of each band in seconds]
+                    if ((int) a->size() >= o + 6 && (int) F (o) == 5) { r.nBd = 5; for (int k = 0; k < 5; ++k) r.bdS[k] = F (o + 1 + k); }
                 }
             }
             if (r.buf || r.nOsc > 0 || r.subG > 0 || r.nzBuf) eng.push (r);
@@ -284,7 +317,7 @@ int main (int argc, char** argv)
     for (int c = 0; c < ch; ++c) for (int i = 0; i < len; ++i) buf.data.setSample (c, i, f[i * ch + c]);
 
     auto js = juce::JSON::parse (juce::File (argv[4]).loadFileAsString());
-    facet::NativeEngine eng;
+    auto engP = std::make_unique<facet::NativeEngine>(); auto& eng = *engP;
     const double rate = 48000;
     for (auto& v : *js["recipes"].getArray())
     {
