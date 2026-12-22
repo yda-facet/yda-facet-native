@@ -589,6 +589,27 @@ struct Os2xShaper
         return d.run (curve (e), curve (o));
     }
 };
+// DRIVE / FOLD curves as the screen makes them: 21 steps each, 1024 / 2048 points over −1…1, read with straight lines between (0.32.0)
+struct ShapeTab
+{
+    std::vector<float> dr[21], fo[21];
+    ShapeTab()
+    {
+        for (int k = 0; k <= 20; ++k)
+        {
+            dr[k].resize (1024); fo[k].resize (2048); const double K = 1 + k * 2, g = 1 + k * .35;
+            for (int i = 0; i < 1024; ++i) dr[k][(size_t) i] = (float) (std::tanh (K * (i / 1023.0 * 2 - 1)) / std::tanh (K));
+            for (int i = 0; i < 2048; ++i) fo[k][(size_t) i] = (float) std::sin ((i / 2047.0 * 2 - 1) * g * juce::MathConstants<double>::halfPi);
+        }
+    }
+    static const ShapeTab& get() { static ShapeTab t; return t; }
+    static inline float at (const std::vector<float>& c, float x)
+    {
+        const int N = (int) c.size(); const float v = (x + 1.f) * .5f * (float) (N - 1);
+        if (! (v > 0)) return c[0]; if (v >= (float) (N - 1)) return c[(size_t) N - 1];
+        const int k = (int) v; return c[(size_t) k] + (c[(size_t) k + 1] - c[(size_t) k]) * (v - (float) k);
+    }
+};
 // WaveShaper oversample '4x': up 2× → up 2× → curve → down 2× → down 2×
 struct Os4xShaper
 {
@@ -1902,6 +1923,7 @@ struct Voice
     juce::int64 age = 0;          // samples since start
     float env = 1;
     float killGain = 1, killCoef = 0; juce::int64 killAt = -1;
+    int shLat = 0, tailN = 0;     // DRIVE / FOLD delay the sound by 128 samples each; a note that ends still lets them ring out
     int lat = 0;                  // the browser's 2x-oversampled shaper is heard 128 samples later; matched so timing is the same
     Biquad filt, vt, shelf;
     double fcur = 0, fCoef = 0, clkPos = 0, fmMul = 1;
@@ -2174,6 +2196,47 @@ struct BakeData
 };
 struct BakeEvent { int track; double whenMs; BakeData* data; };
 
+// TAPS (0.32.0, engine 29): what the screen looks at — spectra, scopes, meters — while the sound is made here. A tap keeps the last 4096
+// samples (mono); only the taps the screen asks for are written. SKIP BACK keeps the last 30 s of the output for LAB.
+struct Tap
+{
+    static constexpr int N = 4096;
+    std::vector<float> b = std::vector<float> ((size_t) N, 0.f); std::atomic<juce::int64> w { 0 }; std::atomic<bool> on { false };
+    void write (const float* L, const float* R, int n, juce::int64 now)
+    {
+        if (! on.load (std::memory_order_relaxed)) return;
+        const auto w0 = w.load (std::memory_order_relaxed);
+        if (now != w0) { if (now < w0 || now - w0 >= N) std::fill (b.begin(), b.end(), 0.f); else for (auto k = w0; k < now; ++k) b[(size_t) (k & (N - 1))] = 0; }
+        for (int i = 0; i < n; ++i) b[(size_t) ((now + i) & (N - 1))] = (L[i] + R[i]) * .5f;
+        w.store (now + n, std::memory_order_release);
+    }
+    // adds the W samples that end at `end` (what was not written is silence)
+    void read (float* o, int W, juce::int64 end) const
+    {
+        const auto e = w.load (std::memory_order_acquire);
+        for (int i = 0; i < W; ++i) { const auto k = end - W + i; if (k >= 0 && k < e && k >= e - N) o[i] += b[(size_t) (k & (N - 1))]; }
+    }
+};
+struct BackRing
+{
+    std::vector<int16_t> b; int frames = 0; std::atomic<juce::int64> w { 0 };
+    void prepare (double sr) { frames = (int) (34 * sr); b.assign ((size_t) frames * 2, 0); w.store (0); }
+    static inline int16_t q (float x) { return (int16_t) (juce::jlimit (-1.f, 1.f, x) * 32767.f); }
+    void write (const float* L, const float* R, int n)
+    {
+        if (frames == 0) return;
+        auto k = w.load (std::memory_order_relaxed); int p = (int) (k % frames);
+        for (int i = 0; i < n; ++i) { b[(size_t) p * 2] = q (L[i]); b[(size_t) p * 2 + 1] = q (R[i]); if (++p >= frames) p = 0; }
+        w.store (k + n, std::memory_order_release);
+    }
+    std::vector<int16_t> last (double sr) const
+    {
+        const auto e = w.load (std::memory_order_acquire); const int n = (int) juce::jmin (e, (juce::int64) (30 * sr), (juce::int64) frames); std::vector<int16_t> o ((size_t) n * 2);
+        int p = frames > 0 ? (int) ((e - n) % frames) : 0; for (int i = 0; i < n; ++i) { o[(size_t) i * 2] = b[(size_t) p * 2]; o[(size_t) i * 2 + 1] = b[(size_t) p * 2 + 1]; if (++p >= frames) p = 0; }
+        return o;
+    }
+};
+
 struct StripSet { float lo = 0, hi = 0, ring = 0, rhz = 20; };
 struct CxEvent { int track; double whenMs; CxChain* chain; bool quick; float tail; };
 
@@ -2188,6 +2251,9 @@ struct Track
     float pmT[5] { 0, 0, 5.6f, 0, 0 }, pmV[5] { 0, 0, 5.6f, 0, 0 }, pmVtau = .2f; double vibPh = 0, tremPh = 0; bool pmOn = false;
     std::vector<float> pmDet = std::vector<float> (8192), pmTrem = std::vector<float> (8192), pmCut = std::vector<float> (8192);   // KEY releases waiting for their note to start
     struct Dirt { Os2xShaper sh[3]; float cu[2048] {}; };
+    Tap tapPre, tapPost; std::atomic<float> pk { 0 };                // before / after the insert, and the level since the last look (0.32.0)
+    struct Shp { Os2xShaper d[2], f[2]; };
+    std::vector<Shp> shp = std::vector<Shp> ((size_t) maxVoices);     // DRIVE / FOLD: the browser's 2× oversampled shapers per voice slot (0.32.0)
     std::vector<Dirt> dirt = std::vector<Dirt> ((size_t) maxVoices);   // DIRT shaper state and curve per voice slot (on the heap)
     std::atomic<float> vol { .9f }, hz { 10.f }, wet { 0.f };
     float volNow = .9f, hzNow = -1, wetNow = 0;
@@ -2586,6 +2652,8 @@ struct CueOut final : public juce::AudioIODeviceCallback
 
 struct MasterBus
 {
+    Tap tapPre, tapPost, tapOut;   // before / after the master EQ, and the output (0.32.0)
+
     MasterDesc T;   // targets (audio thread copy)
     GlideBq eqB[3], peqB[MasterDesc::maxPeq], flt[3], sf[9];
     int peqSig = -1;
@@ -2670,6 +2738,7 @@ struct MasterBus
             eqB[1].run (L, R, n, 6, 1200, .7f, D.eq[1], sr, .012f);
             eqB[2].run (L, R, n, 4, 5000, .707f, D.eq[2], sr, .012f);
         }
+        tapPre.write (L, R, n, now);
         // master EQ
         {
             int sig = D.nPeq; for (int k = 0; k < D.nPeq; ++k) sig = sig * 7 + D.pt[k];
@@ -2679,6 +2748,7 @@ struct MasterBus
         }
         if (shots != nullptr) shots->add (L, R, n, now);   // v0.30.0
         if (plate != nullptr) plate->add (L, R, n, now);   // v0.31.0 the SCRATCH window
+        tapPost.write (L, R, n, now);
         // v0.29.0 XY FX on the FORGE bus: dry → the filters; the effects join after them (the screen's busSMP.post = MASTER FX in)
         float* xwL = xw[0].data(); float* xwR = xw[1].data();
         const bool xyOn = xyM != nullptr && (int) xw[0].size() >= n && xyM->process (L, R, xwL, xwR, n, now);
@@ -2863,7 +2933,7 @@ public:
     {
         const int hw = (int) std::thread::hardware_concurrency();
         nWorkers = juce::jlimit (0, 3, hw - 1);
-        LfoTables::get();   // the LFO tables are built here, not on the audio thread
+        ShapeTab::get(); LfoTables::get();   // the LFO tables are built here, not on the audio thread
         for (int w = 0; w < nWorkers; ++w)
             workers.push_back (std::make_unique<Worker> (*this, w));
     }
@@ -3029,6 +3099,23 @@ public:
     }
     // v0.31.0 facetNatClick {c:[[whenMs, accent]…]} the metronome
     void clickVar (const juce::var& v) { if (auto* cs = v["c"].getArray()) for (auto& e : *cs) if (auto* a = e.getArray(); a != nullptr && a->size() >= 2) clicks.push ({ (double) (*a)[0], (int) (*a)[1] != 0 }); }
+    // v0.32.0 taps: 0 the output · 1 / 2 before / after the master EQ · 100 + t a track after its insert · 200 + t before it (its lanes together)
+    template <typename F> void eachTap (int key, F&& f)
+    {
+        if (key == 0) f (mbus.tapOut); else if (key == 1) f (mbus.tapPre); else if (key == 2) f (mbus.tapPost);
+        else if (key >= 100 && key < 132) for (int k = 0; k < numLanes; ++k) f (tracks[fam (key - 100, k)].tapPost);
+        else if (key >= 200 && key < 232) for (int k = 0; k < numLanes; ++k) f (tracks[fam (key - 200, k)].tapPre);
+    }
+    void setTaps (const std::vector<int>& keys, bool peaks)
+    {
+        for (auto* t : { &mbus.tapOut, &mbus.tapPre, &mbus.tapPost }) t->on.store (false);
+        for (auto& t : tracks) { t.tapPre.on.store (false); t.tapPost.on.store (false); }
+        for (int k : keys) eachTap (k, [] (Tap& t) { t.on.store (true); });
+        wantPk.store (peaks);
+    }
+    std::vector<float> readTap (int key) { std::vector<float> o ((size_t) (key < 100 ? 4096 : 2048), 0.f); const auto e = tapNow.load (std::memory_order_acquire); eachTap (key, [&] (Tap& t) { t.read (o.data(), (int) o.size(), e); }); return o; }
+    float takeTrackPeak (int t) { float p = 0; for (int k = 0; k < numLanes; ++k) p = juce::jmax (p, tracks[fam (t, k)].pk.exchange (0.f)); return p; }
+    std::vector<int16_t> lastOutput() const { return back.last (sr.load()); }
     // v0.31.0 the headphone cue's mix: decks, master, level
     void setCueMix (float c, float m, float v) { cueT[0].store (c); cueT[1].store (m); cueT[2].store (v); }
     juce::StringArray outputNames() { if (auto* t = device.getCurrentDeviceTypeObject()) { t->scanForDevices(); return t->getDeviceNames (false); } return {}; }
@@ -3215,7 +3302,7 @@ private:
         fx.prepare (rate, maxBlock * 2);
         mbus.prepare (rate, maxBlock * 2); mbus.first = true; mbus.T.room = nullptr;
         for (auto& x : xy) x.prepare (rate, maxBlock * 2);
-        decks.prepare (rate, maxBlock * 2); shots.prepare (rate); plate.prepare (rate); clicks.prepare (rate); for (auto& c : cueB) c.assign ((size_t) maxBlock * 2, 0.f);
+        decks.prepare (rate, maxBlock * 2); shots.prepare (rate); plate.prepare (rate); clicks.prepare (rate); back.prepare (rate); for (auto& c : cueB) c.assign ((size_t) maxBlock * 2, 0.f);
         if (mVar.isObject() && mBuf) { const juce::var v = mVar; const auto b = mBuf; setMasterDesc (v, b); }   // the glue room again at this rate
         if (xyBuf) for (int k = 0; k < 6; ++k) if (xyVar[k].isObject()) { const juce::var v = xyVar[k]; const auto b = xyBuf; setXy (v, b); }
         sampleNow = 0; clkBase = -1;
@@ -3419,6 +3506,7 @@ private:
             const bool cu = cue.on.load() && (int) cueB[0].size() >= n;
             if (cu) for (auto& c : cueB) std::fill_n (c.data(), n, 0.f);
             mbus.process (L, RR, n, fx, sampleNow, &xy[1], &decks, &shots, &plate, cu ? cueB[0].data() : nullptr, cu ? cueB[1].data() : nullptr);
+            mbus.tapOut.write (L, RR, n, sampleNow); back.write (L, RR, n); tapNow.store (sampleNow + n, std::memory_order_release);
             rec.write (L, R, n, sampleNow);
             if (cu)   // the screen's phCue / phMst / phOut
             {
@@ -3485,7 +3573,8 @@ private:
             for (int k = 0; k < t.nRel; ++k) if (t.relId[k] == r.nid) { v.relAbs = t.relAt[k]; t.relAt[k] = t.relAt[t.nRel - 1]; t.relId[k] = t.relId[t.nRel - 1]; --t.nRel; break; }
         if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
         if (r.dType >= 0) { auto& D = t.dirt[(size_t) v.slot]; for (auto& o : D.sh) o = Os2xShaper(); dirtCurve (D.cu, r.dType, r.dDrv); }
-        v.lat = (r.drvK != 0 || r.foldK != 0) ? 128 : 0;
+        v.lat = 0; v.shLat = (r.drvK != 0 ? 128 : 0) + (r.foldK != 0 ? 128 : 0);   // 0.32.0 the shapers delay the sound themselves
+        if (v.shLat > 0) t.shp[(size_t) v.slot] = Track::Shp();
         v.startSample = at + v.lat;
         for (int k = 0; k < juce::jmin (8, r.nOsc); ++k) v.oPhase[k] = r.oPh[k];
         if (r.drC != 0) ChromeOsc::prep (r.drHz, rate, v.dr1, v.dr2, v.drFac);
@@ -3660,7 +3749,14 @@ private:
             L[i] = t.hp.run (0, L[i] * g);
             R[i] = t.hp.run (1, R[i] * g);
         }
+        t.tapPre.write (L, R, n, sampleNow);
         insert (t, L, R, n, rate);
+        t.tapPost.write (L, R, n, sampleNow);
+        if (wantPk.load (std::memory_order_relaxed))
+        {
+            float p = 0; for (int i = 0; i < n; ++i) p = juce::jmax (p, std::abs (L[i]), std::abs (R[i]));
+            if (p > t.pk.load (std::memory_order_relaxed)) t.pk.store (p, std::memory_order_relaxed);
+        }
 
         // FX SEND: dry ×(1 − SEND) to the mix, ×SEND to the board (both smoothed 15 ms like the browser's faders)
         {
@@ -3857,16 +3953,10 @@ private:
         else t.compWas = false;
     }
 
-    static inline float shape (const Recipe& r, float x)
+    static inline float crush (const Recipe& r, float x)
     {
-        if (r.drvK != 0) { const float K = (float) (1 + juce::jmax (0, r.drvK) * 2); x = std::tanh (K * juce::jlimit (-1.f, 1.f, x)) / std::tanh (K) * r.drvGain; }
-        if (r.foldK != 0) { const float g = 1.f + juce::jmax (0, r.foldK) * .35f; x = std::sin (juce::jlimit (-1.f, 1.f, x) * g * juce::MathConstants<float>::halfPi) * r.foldGain; }
-        if (r.crushBits > 0)
-        {
-            const float Lq = std::pow (2.f, (float) (r.crushBits - 1));
-            x = juce::jlimit (-1.f, 1.f, (std::floor (juce::jlimit (-1.f, 1.f, x) * Lq) + .5f) / Lq) * r.crushGain;
-        }
-        return x;
+        const float Lq = std::pow (2.f, (float) (r.crushBits - 1));
+        return juce::jlimit (-1.f, 1.f, (std::floor (juce::jlimit (-1.f, 1.f, x) * Lq) + .5f) / Lq) * r.crushGain;
     }
 
     static bool r_lfo (const Voice& v, int k) { return v.rc.lfo[k].d > 0; }
@@ -3938,15 +4028,17 @@ private:
             const juce::int64 s = sampleNow + i;
             if (s < v.startSample) continue;
             const juce::int64 age = s - v.startSample;
-            if ((stopAt >= 0 && age >= stopAt) || (v.killAt >= 0 && v.killGain < 1.0e-4f)) { v.active = false; return; }
-            if (! v.sDone && ((v.lE <= 0 && v.pos >= v.srcEnd - 1) || (sStopAt >= 0 && age >= sStopAt)))
+            if (v.killAt >= 0 && v.killGain < 1.0e-4f) { v.active = false; return; }
+            if (v.tailN > 0) { if (--v.tailN == 0) { v.active = false; return; } }
+            else if (stopAt >= 0 && age >= stopAt) { if (v.shLat == 0) { v.active = false; return; } v.tailN = v.shLat; }
+            if (v.tailN == 0 && ! v.sDone && ((v.lE <= 0 && v.pos >= v.srcEnd - 1) || (sStopAt >= 0 && age >= sStopAt)))
             {
-                if (! hasO) { v.active = false; return; }
+                if (! hasO) { if (v.shLat == 0) { v.active = false; return; } v.tailN = v.shLat; }
                 v.sDone = true;   // the oscillators go on: the sample is silent from here
             }
 
-            float l = 0, rr = 0;
-            if (! v.sDone)
+            float l = 0, rr = 0; const bool src = v.tailN == 0;
+            if (src && ! v.sDone)
             {
             // read (linear interpolation)
             const int ip = (int) v.pos; const float fr = (float) (v.pos - ip);
@@ -3986,7 +4078,7 @@ private:
             if (v.lE > 0 && v.pos >= v.lE) v.pos -= v.lD;   // wrap, keeping the fraction
             }
             // SYNTH: the oscillators' detune is a-rate in the browser — FM thump, PITCH LFO and drift are followed every sample
-            if (hasO)
+            if (src && hasO)
             {
                 const double t = (double) age / rate;
                 double c = 0;
@@ -4044,7 +4136,7 @@ private:
                 l += o; rr += o;
             }
             // CLICK (mono, joins before the envelope like in the browser)
-            if (r.clk != nullptr)
+            if (src && r.clk != nullptr)
             {
                 const int cl = r.clk->data.getNumSamples();
                 if (v.clkPos < cl - 1)
@@ -4071,7 +4163,21 @@ private:
             l *= v.env; rr *= v.env;
 
             // shapers → filter → velocity tone → organic shelf
-            if (r.drvK || r.foldK || r.crushBits) { l = shape (r, l); rr = shape (r, rr); }
+            if (v.shLat > 0)
+            {
+                auto& S = tk.shp[(size_t) v.slot]; const auto& T = ShapeTab::get();
+                if (r.drvK != 0)
+                {
+                    const auto& c = T.dr[juce::jlimit (0, 20, r.drvK)]; auto f = [&c] (float x) { return ShapeTab::at (c, x); };
+                    l = S.d[0].run (l, f) * r.drvGain; rr = v.stereo ? S.d[1].run (rr, f) * r.drvGain : l;
+                }
+                if (r.foldK != 0)
+                {
+                    const auto& c = T.fo[juce::jlimit (0, 20, r.foldK)]; auto f = [&c] (float x) { return ShapeTab::at (c, x); };
+                    l = S.f[0].run (l, f) * r.foldGain; rr = v.stereo ? S.f[1].run (rr, f) * r.foldGain : l;
+                }
+            }
+            if (r.crushBits > 0) { l = crush (r, l); rr = crush (r, rr); }
             const double tPost = (double) (age + v.lat) / rate;   // what follows the shapers runs on the screen's clock (the shaper delay is on the sound only)
             if (r.ldMode >= 0)
             {
@@ -4170,6 +4276,7 @@ private:
     juce::var xyVar[6]; std::function<const SampleBuf* (int)> xyBuf;
     DeckBox decks; ShotBox shots;   // v0.30.0
     PlateBox plate; ClickBox clicks;   // v0.31.0
+    BackRing back; std::atomic<juce::int64> tapNow { 0 }; std::atomic<bool> wantPk { false };   // v0.32.0
     std::vector<float> cueB[2]; std::atomic<float> cueT[3] { 1.f, 0.f, .8f }; float cueN[3] { 1, 0, .8f };
 public:
     CueOut cue;
