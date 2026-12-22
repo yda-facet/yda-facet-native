@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.32.0 DRIVE / FOLD run through the browser's 2x oversampled shapers (they were rough on bright sounds); the screen can look at and capture
+//        the app's sound: spectra, scopes, track meters, the visuals (facetNatTap) and LAB's SKIP BACK (facetNatBack) (engine 29)
 // 0.31.0 the last sounds of the screen: a swapped / JAM sound with a strip of its own (its own lane, 128 tracks), CHOP SHAPE with drive, ACID
 //        or a synth (5 bands inside one note), the metronome, the SCRATCH window, and the DJ headphone cue on a second output (engine 28)
 // 0.30.0 the DJ decks play in the app (facetNatDeck), EVOLVE's one-shots / tape stop / backspin too (facetNatShot), and a SEND cable
@@ -444,7 +446,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.31.0',engine:28,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.32.0',engine:29,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -541,6 +543,7 @@ static const char* userScript = R"JS(
 //   facetNatXy {b, w, dry, u}  the XY FX on the SEND return (b 0), the FORGE bus (b 1) or a DJ deck (b 2–5, engine 27) (engine 26, see setXy)
 //   facetNatDeck {d, c, p}  a DJ deck's commands and strip;  facetNatShot {k, w, id, g, dur}  a one-shot on the FORGE bus (engine 27)
 //   facetNatPlate {c}  the SCRATCH window;  facetNatClick {c}  the metronome;  facetNatCue {dev, mix}  the DJ headphone cue on a second output (engine 28)
+//   facetNatTap {k:[keys], pk}  what the screen looks at → facetNatTapData {k, sr, d} (int16) and tp in facetNatMeter;  facetNatBack {}  the last 30 s → facetNatBackData {i, n, sr, frames, d} (engine 29)
 //   facetNatCurve {k, d}       a wave-shaper curve for the circuit models (float32, base64), sent once
 //   facetNatFree {ids:[…]}     samples the screen no longer uses (old REVERB rooms) are dropped
 //   facetNatRec {on, w}         LIVE REC from browser time w / stop → facetNatRecData {i, n, sr, frames, dropped, d} (int16 stereo, base64, in pieces)
@@ -873,6 +876,37 @@ public:
         emit ("facetNatCueState", juce::var (o));
     }
 
+    void onTap (const juce::var& v)   // v0.32.0
+    {
+        if (engine == nullptr) return;
+        taps.clear(); if (auto* a = v["k"].getArray()) for (auto& x : *a) taps.push_back ((int) x);
+        tapPk = (bool) v["pk"]; tapAt = 0; engine->setTaps (taps, tapPk);
+    }
+    void onBack (const juce::var&) { if (engine == nullptr) return; backD = engine->lastOutput(); backI = 0; backSend = true; }
+    void sendTaps()
+    {
+        for (int k = 0; k < juce::jmin (4, (int) taps.size()); ++k)   // at most 4 windows a tick; more take turns
+        {
+            const int key = taps[(size_t) (tapAt++ % (int) taps.size())]; const auto w = engine->readTap (key);
+            std::vector<int16_t> q (w.size()); float p = 0; for (size_t i = 0; i < w.size(); ++i) { q[i] = facet::BackRing::q (w[i]); p = juce::jmax (p, std::abs (w[i])); }
+            auto* m = new juce::DynamicObject(); m->setProperty ("k", key); m->setProperty ("sr", engine->getSampleRate());
+            m->setProperty ("d", p > 0 ? juce::Base64::toBase64 (q.data(), q.size() * 2) : juce::String());
+            emit ("facetNatTapData", juce::var (m));
+        }
+        if (backSend)
+        {
+            const int P = 65536, F = (int) (backD.size() / 2), nP = juce::jmax (1, (F + P - 1) / P);
+            for (int k = 0; k < 2 && backSend; ++k)
+            {
+                const int a = backI * P, b = juce::jmin (F, a + P); auto* m = new juce::DynamicObject();
+                m->setProperty ("i", backI); m->setProperty ("n", nP); m->setProperty ("sr", engine->getSampleRate()); m->setProperty ("frames", F);
+                m->setProperty ("d", b > a ? juce::Base64::toBase64 (backD.data() + (size_t) a * 2, (size_t) (b - a) * 4) : juce::String());
+                emit ("facetNatBackData", juce::var (m)); if (++backI >= nP) { backSend = false; backD = {}; }
+            }
+        }
+    }
+    std::vector<int> taps; bool tapPk = false, backSend = false; int tapAt = 0, backI = 0; std::vector<int16_t> backD;
+
     void onPing (const juce::var& v)
     {
         auto* o = new juce::DynamicObject();
@@ -905,14 +939,16 @@ private:
         if (engine == nullptr || ! emit) return;
         {
             const float pk = engine->takeMasterPeak();
-            if (pk > 0 || meterLive)
+            if (pk > 0 || meterLive || tapPk)
             {
                 meterLive = pk > 0;
                 auto* m = new juce::DynamicObject();
                 m->setProperty ("p", std::round (pk * 10000.f) / 10000.0);
                 m->setProperty ("gr", std::round (engine->masterGr() * 100.f) / 100.0);
+                if (tapPk) { juce::Array<juce::var> a; for (int t = 0; t < 32; ++t) a.add (std::round (engine->takeTrackPeak (t) * 10000.f) / 10000.0); m->setProperty ("tp", a); }
                 emit ("facetNatMeter", juce::var (m));
             }
+            sendTaps();
         }
         if (++outTick >= 45) { outTick = 0; if (engine->applyOutput (wantOut)) emitOut();
             if (engine->cue.want.isNotEmpty() && (! engine->cue.ok (engine->cue.want) || engine->cue.want == engine->outputName())) { engine->cue.close(); emitCue ("gone"); } }   // every 1.5 s: did the Mac's output change?
@@ -1000,6 +1036,8 @@ public:
                      .withEventListener ("facetNatXy", [this] (juce::var v) { nat.onXy (v); })
                      .withEventListener ("facetNatDeck", [this] (juce::var v) { nat.onDeck (v); })
                      .withEventListener ("facetNatShot", [this] (juce::var v) { nat.onShot (v); })
+                     .withEventListener ("facetNatTap", [this] (juce::var v) { nat.onTap (v); })
+                     .withEventListener ("facetNatBack", [this] (juce::var v) { nat.onBack (v); })
                      .withEventListener ("facetNatPlate", [this] (juce::var v) { nat.onPlate (v); })
                      .withEventListener ("facetNatClick", [this] (juce::var v) { nat.onClick (v); })
                      .withEventListener ("facetNatCue", [this] (juce::var v) { nat.onCue (v); })
