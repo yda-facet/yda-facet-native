@@ -772,16 +772,216 @@ struct FxProc
     }
 };
 
-struct FxSlotPlan { FxProc* proc = nullptr; int type = 0; bool on = false; float m = 0, tail = 0; float p[5] {}; ConvInst* ir = nullptr; int src[17] {}; int nSrc = 0; };
+//==============================================================================
+// XY FX in the app (0.29.0, engine 26): the screen's XY pads put up to four effects each on a bus — the SEND return (b 0) or the
+// FORGE bus between the master EQ and the master filter (b 1). Node for node like the browser's xuBuild / xpSet / busDuck:
+//   bus in ─┬─ ×dry ─────────────────────────────────────────── (b 1: → master filter …)
+//           └─ ×in → effect → ×out ──────────────────────────── (b 1: joins after the master filter, before MASTER FX)
+// ECHO (delay ↔ low-pass −3.5 dB ↔ high-pass −3.5 dB ↔ feedback), REVERB (high-pass → low-pass → the screen's 2.6 s room),
+// LPF / HPF, FLANGER (4 ms delay swept by a sine, fed back), CRUSH (the screen's curve, then a low-pass), GATE (a square LFO
+// through a 160 Hz low-pass moves the level). The screen sends each param's target and time constant (its setTargetAtTime)
+// whenever a pad moves; the app glides there from the moment the screen meant. What a loop
+// feeds back comes one render block (128 samples) late, as measured in the browser.
+struct XyUnit
+{
+    int key = -1, type = -1;
+    float inT = 0, inTau = .01f, outT = 0, outTau = .03f, in = 0, out = 0;
+    float pT[4] {}, pTau[4] { .03f, .03f, .03f, .03f }; double p[4] {};   // double: a float stops short of a slow glide's end
+    float crushA = 12; double crushL = 0;
+    Biquad b1, b2; double gf1 = -1, gq1 = -1, gf2 = -1, gq2 = -1;
+    std::vector<float> dl[2]; int dw = 0;
+    float zPrev[2] {};
+    double ph = 0;
+    ConvInst* room = nullptr;
+};
+struct XyBusDesc
+{
+    static constexpr int maxU = 12;
+    float dryT = 1, dryTau = .01f; int nU = 0;
+    struct U { int key = -1, type = -1; float inT = 0, inTau = .01f, outT = 0, outTau = .03f, pT[4] {}, pTau[4] { .03f, .03f, .03f, .03f }; float crushA = 12; ConvInst* room = nullptr; XyUnit* unit = nullptr; } u[maxU];
+    double whenMs = 0;
+};
+struct XyBus
+{
+    static constexpr int maxU = XyBusDesc::maxU;
+    XyUnit* u[maxU] {}; int nU = 0;                       // the units on the bus now
+    std::map<int, std::unique_ptr<XyUnit>> own;   // every unit ever used (made on the message thread, kept: the audio thread never allocates)
+    float dry = 1, dryT = 1, dryTau = .01f;
+    double sr = 48000; bool live = false;
+    std::vector<float> wL, wR, xL, xR, cL, cR, one;
+    // pending desc from the message thread
+    juce::SpinLock lock; XyBusDesc next; std::atomic<bool> dirty { false }; bool havePend = false; XyBusDesc pend; juce::int64 pendAt = 0;
+
+    void prepare (double rate, int maxN)
+    {
+        sr = rate;
+        for (auto* v : { &wL, &wR, &xL, &xR, &cL, &cR }) v->assign ((size_t) maxN, 0.f);
+        one.assign ((size_t) maxN, 1.f);
+        for (auto& o : own) size (*o.second);
+        nU = 0; dry = dryT = 1; live = false; havePend = false;
+    }
+    void grow (int maxN) { for (auto* v : { &wL, &wR, &xL, &xR, &cL, &cR }) v->assign ((size_t) maxN, 0.f); one.assign ((size_t) maxN, 1.f); }
+    void size (XyUnit& x) { for (auto& d : x.dl) d.assign ((size_t) (x.type == 0 || x.type == 4 ? (int) std::ceil (sr * (x.type == 0 ? 4.0 : .05)) + 136 : 1), 0.f); }
+    // message thread: the unit (pad corner + effect) with its delay lines
+    XyUnit* unitFor (int key, int type)
+    {
+        auto& p = own[key * 8 + type];
+        if (p == nullptr) { p = std::make_unique<XyUnit>(); p->key = key; p->type = type; size (*p); }
+        return p.get();
+    }
+    static float kf (double tau, double sr) { return (float) (1.0 - std::exp (-1.0 / (juce::jmax (1.0e-5, tau) * sr))); }
+    static void defaults (XyUnit& x)
+    {
+        static const float D[7][4] = { { 0, .5f, 20000, 20 }, { 20000, 20, 0, 0 }, { 20000, .7f, 0, 0 }, { 10, .7f, 0, 0 }, { .5f, .002f, .5f, 0 }, { 20000, 0, 0, 0 }, { 440, 1, 0, 0 } };
+        for (int k = 0; k < 4; ++k) x.p[k] = D[x.type][k];
+        x.in = 0; x.out = 0; x.gf1 = x.gq1 = x.gf2 = x.gq2 = -1; x.b1 = Biquad(); x.b2 = Biquad(); x.zPrev[0] = x.zPrev[1] = 0; x.ph = 0; x.dw = 0;
+        for (auto& d : x.dl) std::fill (d.begin(), d.end(), 0.f);
+        x.crushA = 12; x.crushL = 0;
+    }
+    // message thread: the latest settings (applied at whenMs)
+    void setNext (XyBusDesc d) { for (int k = 0; k < d.nU; ++k) d.u[k].unit = unitFor (d.u[k].key, d.u[k].type); const juce::SpinLock::ScopedLockType sl (lock); next = d; dirty.store (true); }
+
+    void apply (const XyBusDesc& d)
+    {
+        XyUnit* old[maxU]; const int nOld = nU;
+        for (int k = 0; k < nOld; ++k) old[k] = u[k];
+        nU = 0;
+        for (int k = 0; k < d.nU && nU < maxU; ++k)
+        {
+            const auto& D = d.u[k]; if (D.unit == nullptr) continue;
+            auto& x = *D.unit;
+            bool was = false; for (int j = 0; j < nOld; ++j) was |= old[j] == D.unit;
+            if (! was) defaults (x);   // plugged in anew: starts from the node defaults, like a freshly built one
+            x.inT = D.inT; x.inTau = D.inTau; x.outT = D.outT; x.outTau = D.outTau;
+            for (int j = 0; j < 4; ++j) { x.pT[j] = D.pT[j]; x.pTau[j] = D.pTau[j]; }
+            if (x.type == 5) x.crushL = std::pow (2.0, (double) std::lround (16.0 - D.crushA * 14.0) - 1);
+            x.room = D.room;
+            u[nU++] = D.unit;
+        }
+        dryT = d.dryT; dryTau = d.dryTau;
+        live = true;
+    }
+
+    // audio thread: take a new desc (when it is due) — call at the block start with the block's sample span
+    template <typename TS> void poll (juce::int64 now, int n, TS&& toSample)
+    {
+        if (dirty.load())
+        {
+            const juce::SpinLock::ScopedTryLockType sl (lock);
+            if (sl.isLocked()) { pend = next; havePend = true; pendAt = toSample (next.whenMs); dirty.store (false); }
+        }
+        (void) now; (void) n;
+    }
+
+    static inline float rd (const std::vector<float>& d, int w, double delay)   // linear interpolation `delay` samples back from w
+    {
+        const int N = (int) d.size(); double r = w - delay; while (r < 0) r += N;
+        const int i0 = (int) r; const float f = (float) (r - i0); const int i1 = (i0 + 1) % N;
+        return d[(size_t) i0] + (d[(size_t) i1] - d[(size_t) i0]) * f;
+    }
+
+    // in place: L/R = dry × in; W (wet) gets the effects. Returns false when the bus is idle (L/R untouched, W zero).
+    bool process (float* L, float* R, float* WL, float* WR, int n, juce::int64 now)
+    {
+        std::fill_n (WL, n, 0.f); std::fill_n (WR, n, 0.f);
+        if (! live && ! havePend) return false;
+        if (nU == 0 && ! havePend && dry == 1.f && dryT == 1.f) return false;
+        int i0 = 0;
+        while (i0 < n)
+        {
+            int e = n;
+            if (havePend) { const juce::int64 at = pendAt - now; if (at <= i0) { apply (pend); havePend = false; continue; } if (at < n) e = (int) at; }
+            seg (L + i0, R + i0, WL + i0, WR + i0, e - i0);
+            i0 = e;
+        }
+        return true;
+    }
+
+    void seg (float* L, float* R, float* WL, float* WR, int n)
+    {
+        if (n <= 0) return;
+        const double rate = sr;
+        float* xl = xL.data(); float* xr = xR.data();
+        std::copy_n (L, n, xl); std::copy_n (R, n, xr);
+        // dry
+        { const float k = kf (dryTau, rate); for (int i = 0; i < n; ++i) { L[i] *= dry; R[i] *= dry; dry += (dryT - dry) * k; } if (std::abs (dry - dryT) < 1.0e-6f) dry = dryT; }
+        auto& O = ChromeOsc::get();
+        for (int q = 0; q < nU; ++q)
+        {
+            auto& x = *u[q]; if (x.type < 0) continue;
+            const float ki = kf (x.inTau, rate), ko = kf (x.outTau, rate);
+            double kp[4]; for (int j = 0; j < 4; ++j) kp[j] = 1.0 - std::exp (-1.0 / (juce::jmax (1.0e-5, (double) x.pTau[j]) * rate));
+            if (x.in == 0 && x.inT == 0 && x.out == 0 && x.outT == 0 && x.type != 0 && x.type != 1 && x.type != 4) continue;
+            float* yl = wL.data(); float* yr = wR.data();
+            for (int i = 0; i < n; ++i)
+            {
+                const float a = xl[i] * x.in, b = xr[i] * x.in;
+                float oa = 0, ob = 0;
+                // biquad coefficients follow their params every 32 samples (k-rate-like)
+                const bool up = (i & 31) == 0;
+                switch (x.type)
+                {
+                    case 0: {   // ECHO: p0 delay s, p1 feedback, p2 low-pass Hz, p3 high-pass Hz
+                        if (up) { if (x.gf1 != x.p[2]) { x.gf1 = x.p[2]; x.b1.set (1, x.p[2], -3.5, rate); } if (x.gf2 != x.p[3]) { x.gf2 = x.p[3]; x.b2.set (2, x.p[3], -3.5, rate); } }
+                        const double dS = juce::jlimit (0.0, (double) x.dl[0].size() - 132, (double) x.p[0] * rate);
+                        const float d0 = rd (x.dl[0], x.dw, dS), d1 = rd (x.dl[1], x.dw, dS);
+                        const float z0 = x.b2.run (0, x.b1.run (0, d0)), z1 = x.b2.run (1, x.b1.run (1, d1));
+                        // the browser feeds a loop back one render block (128 samples) late: measured
+                        { const int S2 = (x.dw + 128) % (int) x.dl[0].size(); x.dl[0][(size_t) x.dw] += a; x.dl[1][(size_t) x.dw] += b; x.dl[0][(size_t) S2] = z0 * (float) x.p[1]; x.dl[1][(size_t) S2] = z1 * (float) x.p[1]; }
+                        x.dw = (x.dw + 1) % (int) x.dl[0].size();
+                        oa = z0; ob = z1; break; }
+                    case 1: {   // REVERB: p0 low-pass, p1 high-pass (Q 1 dB) → room (after the loop)
+                        if (up) { if (x.gf1 != x.p[0]) { x.gf1 = x.p[0]; x.b1.set (1, x.p[0], 1, rate); } if (x.gf2 != x.p[1]) { x.gf2 = x.p[1]; x.b2.set (2, x.p[1], 1, rate); } }
+                        oa = x.b1.run (0, x.b2.run (0, a)); ob = x.b1.run (1, x.b2.run (1, b)); break; }
+                    case 2: case 3: {   // LPF / HPF: p0 Hz, p1 Q (dB)
+                        if (up && (x.gf1 != x.p[0] || x.gq1 != x.p[1])) { x.gf1 = x.p[0]; x.gq1 = x.p[1]; x.b1.set (x.type == 2 ? 1 : 2, x.p[0], x.p[1], rate); }
+                        oa = x.b1.run (0, a); ob = x.b1.run (1, b); break; }
+                    case 4: {   // FLANGER: p0 LFO Hz, p1 depth s, p2 feedback; 4 ms + depth × sine
+                        const double dS = juce::jlimit (0.0, (double) x.dl[0].size() - 132, (.004 + x.p[1] * std::sin (juce::MathConstants<double>::twoPi * x.ph)) * rate);
+                        x.ph += x.p[0] / rate; x.ph -= std::floor (x.ph);
+                        const float d0 = rd (x.dl[0], x.dw, dS), d1 = rd (x.dl[1], x.dw, dS);
+                        { const int S2 = (x.dw + 128) % (int) x.dl[0].size(); x.dl[0][(size_t) x.dw] += a; x.dl[1][(size_t) x.dw] += b; x.dl[0][(size_t) S2] = d0 * (float) x.p[2]; x.dl[1][(size_t) S2] = d1 * (float) x.p[2]; }
+                        x.dw = (x.dw + 1) % (int) x.dl[0].size();
+                        oa = d0; ob = d1; break; }
+                    case 5: {   // CRUSH: curve, then low-pass p0 (Q 1 dB)
+                        if (up && x.gf1 != x.p[0]) { x.gf1 = x.p[0]; x.b1.set (1, x.p[0], 1, rate); }
+                        const int N = 8192; const double cl = x.crushL;   // the screen's crushCurve (8192 points), read like a WaveShaper
+                        auto pt = [cl] (int k) { const double v = k / 8191.0 * 2 - 1; return (float) juce::jlimit (-1.0, 1.0, (std::floor (v * cl) + .5) / cl); };
+                        auto cv = [&] (float v) { const float t = (v + 1.f) * .5f * (float) (N - 1); if (t <= 0) return pt (0); if (t >= (float) (N - 1)) return pt (N - 1); const int k = (int) t; const float c0 = pt (k); return c0 + (pt (k + 1) - c0) * (t - (float) k); };
+                        oa = x.b1.run (0, cv (a)); ob = x.b1.run (1, cv (b)); break; }
+                    case 6: {   // GATE: level p1 + p2 × lowpass160(square at p0 Hz)
+                        if (x.gf1 < 0) { x.gf1 = 1; x.b1.set (1, 160, 1, rate); }
+                        int r1, r2; float fac; ChromeOsc::prep (x.p[0], rate, r1, r2, fac);
+                        const float sq = O.value (2, r1, r2, fac, x.ph); x.ph += x.p[0] / rate; x.ph -= std::floor (x.ph);
+                        const float g = (float) (x.p[1] + x.p[2] * x.b1.run (0, sq));
+                        oa = a * g; ob = b * g; break; }
+                    default: break;
+                }
+                yl[i] = oa; yr[i] = ob;
+                x.in += (x.inT - x.in) * ki;   // after use: at the event itself the browser still has the old value
+                for (int j = 0; j < 4; ++j) x.p[j] += (x.pT[j] - x.p[j]) * kp[j];
+            }
+            if (x.type == 1)   // the room, then × out
+            {
+                std::fill_n (cL.data(), n, 0.f); std::fill_n (cR.data(), n, 0.f);
+                if (x.room != nullptr) x.room->process (yl, yr, cL.data(), cR.data(), n, one.data());
+                std::copy_n (cL.data(), n, yl); std::copy_n (cR.data(), n, yr);
+            }
+            for (int i = 0; i < n; ++i) { WL[i] += yl[i] * x.out; WR[i] += yr[i] * x.out; x.out += (x.outT - x.out) * ko; }
+        }
+    }
+};
+
+struct FxSlotPlan { FxProc* proc = nullptr; int type = 0; bool on = false; float m = 0, tail = 0; float p[5] {}; ConvInst* ir = nullptr; int src[33] {}; int nSrc = 0; };
 struct FxBoardRt { float inG = 1; juce::int64 quiet = 0; bool asleep = false; };
-struct FxBoardPlan { int id = -1; FxBoardRt* rt = nullptr; int nSlots = 0; FxSlotPlan s[16]; int nBays = 0; int bay[4][17] {}; int bayN[4] {}; float bayG = 1; };
+struct FxBoardPlan { int id = -1; FxBoardRt* rt = nullptr; int nSlots = 0; FxSlotPlan s[32]; int nBays = 0; int bay[8][33] {}; int bayN[8] {}; float bayG = 1; };
 struct FxPlan { bool on = true, kill = false; int nBoards = 0; FxBoardPlan b[8]; int gen = 0; bool hasM = false; FxBoardPlan m; };   // m: the MASTER FX board (app 0.19.0)
 
 //==============================================================================
 class FxHost
 {
 public:
-    static constexpr int maxBoards = 8, maxSlots = 16;   // 16 since 0.24.0: a coloured cable is a slot of its own
+    static constexpr int maxBoards = 8, maxSlots = 32;   // 16 since 0.24.0 (a coloured cable is a slot of its own), 32 since 0.29.0
 
     FxHost() { F1.init (ConvInst::N1); F2.init (ConvInst::N2); resetTrackBoards(); }
 
@@ -817,7 +1017,7 @@ public:
     void setTrackBoard (int t, int id) { if (t >= 0 && t < 64) trackBoard[t].store (id); }
 
     // audio thread: sends[t] (stereo, n) for each track that sent something this block; L/R: the mix before the master
-    void render (const float* const* sendL, const float* const* sendR, const int* sendBoard, int nSend, float* L, float* R, int n, juce::int64 now)
+    void render (const float* const* sendL, const float* const* sendR, const int* sendBoard, int nSend, float* L, float* R, int n, juce::int64 now, XyBus* xyS = nullptr)
     {
         if (dirty.load())
         {
@@ -899,6 +1099,7 @@ public:
         retLive = chainPk > 0 || retQuiet < 512;
         retQuiet += n;
         const float bypT = act.on ? 0.f : 1.f;
+        float* rL = bufs[12].data(); float* rR = rL + mb;   // v0.29.0 the return, then the XY FX on it (the screen's busSFX)
         for (int i = 0; i < n; ++i)
         {
             ret += (retT - ret) * kr; byp += (bypT - byp) * k02;
@@ -911,10 +1112,16 @@ public:
                 // the old single filter was only right below 0.7, and a loud return (DRIVE, SPRING) goes past it
                 const float z = retLive ? retOs[c].run (x, [] (float v) { return clip (v); }) : 0.f;
                 float o = z + byp * (c == 0 ? yL[i] : yR[i]);
-                (c == 0 ? L : R)[i] += o;
+                (c == 0 ? rL : rR)[i] = o;
             }
             clipW = (clipW + 1) & 255;
         }
+        if (xyS != nullptr)
+        {
+            float* wL = bufs[13].data(); float* wR = wL + mb;
+            if (xyS->process (rL, rR, wL, wR, n, now)) { juce::FloatVectorOperations::add (rL, wL, n); juce::FloatVectorOperations::add (rR, wR, n); }
+        }
+        juce::FloatVectorOperations::add (L, rL, n); juce::FloatVectorOperations::add (R, rR, n);
         (void) anySend;
     }
 
@@ -964,6 +1171,14 @@ public:
         const std::lock_guard<std::mutex> bl (buildMx);
         if (! getBuf) getBuf = std::move (buf);
         return room (999, id, juce::Time::getMillisecondCounterHiRes());
+    }
+
+    // v0.29.0 an XY REVERB's room (one per XY unit: each keeps its own state; kept while the screen lists the unit)
+    ConvInst* xyRoom (int unitKey, int id, std::function<const SampleBuf* (int)> buf)
+    {
+        const std::lock_guard<std::mutex> bl (buildMx);
+        if (! getBuf) getBuf = std::move (buf);
+        return roomK ("xy" + juce::String (unitKey) + ":" + juce::String (id), id, juce::Time::getMillisecondCounterHiRes());
     }
 
     static inline bool browserStart = false;   // tests: an effect starts from the browser's node defaults (as if just made) and eases to its knobs
@@ -1537,7 +1752,7 @@ private:
                         auto& S = B.s[B.nSlots];
                         S.type = (int) sv["t"]; S.on = (bool) sv["on"]; S.m = (float) (double) sv["m"]; S.tail = (float) (double) sv["tail"];
                         if (auto* p = sv["p"].getArray()) for (int k = 0; k < juce::jmin (5, p->size()); ++k) S.p[k] = (float) (double) (*p)[k];
-                        if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 17) S.src[S.nSrc++] = (int) x;
+                        if (auto* src = sv["src"].getArray()) for (auto& x : *src) if (S.nSrc < 33) S.src[S.nSrc++] = (int) x;
                         if (S.type >= 1 && S.type <= 12)
                         {
                             juce::String key = juce::String (B.id) + ":" + sv["k"].toString() + ":" + juce::String (S.type);
@@ -1560,8 +1775,8 @@ private:
                 if (auto* os = bv["o"].getArray())
                     for (auto& ov : *os)
                     {
-                        if (B.nBays >= 4) break;
-                        if (auto* a = ov.getArray()) for (auto& x : *a) if (B.bayN[B.nBays] < 17) B.bay[B.nBays][B.bayN[B.nBays]++] = (int) x;
+                        if (B.nBays >= 8) break;
+                        if (auto* a = ov.getArray()) for (auto& x : *a) if (B.bayN[B.nBays] < 33) B.bay[B.nBays][B.bayN[B.nBays]++] = (int) x;
                         ++B.nBays;
                     }
             };
@@ -1575,7 +1790,7 @@ private:
         if (v["m"].isObject()) { parseBoard (v["m"], P.m); P.hasM = true; }
         // procs and rooms no longer named are kept for 10 s (the audio thread may still hold them until it takes this plan)
         for (auto it = procs.begin(); it != procs.end();) { if (! used.count (it->first) && now - it->second.seen > 10000) it = procs.erase (it); else ++it; }
-        for (auto it = rooms.begin(); it != rooms.end();) { if (now - it->second.seen > 10000 && ! roomUsed (P, it->second.c.get()) && ! it->first.startsWith ("999:")) it = rooms.erase (it); else ++it; }   // 999: the glue room (held by the master)
+        for (auto it = rooms.begin(); it != rooms.end();) { if (now - it->second.seen > 10000 && ! roomUsed (P, it->second.c.get()) && ! it->first.startsWith ("999:") && ! it->first.startsWith ("xy")) it = rooms.erase (it); else ++it; }   // 999: the glue room (held by the master)
         const juce::SpinLock::ScopedLockType sl (lock);
         P.gen = ++gen; next = P; dirty.store (true);
     }
@@ -1589,10 +1804,10 @@ private:
 
     // the screen's room (sample `id`) for one board: resampled to the engine rate, normalised like the browser's ConvolverNode
     // (1 / RMS power, −58 dB calibration, × 44100 / rate), built once — the audio thread then only runs it
-    ConvInst* room (int board, int id, double now)
+    ConvInst* room (int board, int id, double now) { return roomK (juce::String (board) + ":" + juce::String (id), id, now); }
+    ConvInst* roomK (const juce::String& key, int id, double now)
     {
         if (id <= 0 || ! getBuf) return nullptr;
-        const juce::String key = juce::String (board) + ":" + juce::String (id);
         if (auto it = rooms.find (key); it != rooms.end()) { it->second.seen = now; return it->second.c.get(); }
         const SampleBuf* b = getBuf (id);
         if (b == nullptr || b->data.getNumSamples() < 1) return nullptr;
@@ -1633,7 +1848,7 @@ private:
     FxPlan act; bool actOk = false;
     double sr = 48000; int mb = 512;
     std::vector<float> bufs[16];
-    std::vector<float> sbuf[maxSlots];   // one per slot of a board (0.24.0: own array, up to 16)
+    std::vector<float> sbuf[maxSlots];   // one per slot of a board (0.24.0: own array, up to 16; 0.29.0: 32)
     std::vector<float> gainBuf = std::vector<float> (8192, 0.f);
     std::vector<float> clipDl[2]; int clipW = 0; Os2xShaper retOs[2];
     juce::int64 retQuiet = 0; bool retLive = true;
@@ -2035,7 +2250,7 @@ struct MasterBus
     CompKernel bc, glueK, mK;
     Biquad gLo[2], gHi[2], gHp, mLo[2], mHi[2], iso[8];
     Os2xShaper gOs[2]; Os4xShaper cOs[2];
-    std::vector<float> b0, b1, b2, b3, b4, b5, rgBuf;
+    std::vector<float> b0, b1, b2, b3, b4, b5, rgBuf, xw[2];
     std::atomic<float> peak { 0 }, gr { 0 };
     double rate = 0; juce::int64 quietOut = 0;
 
@@ -2052,7 +2267,7 @@ struct MasterBus
     void prepare (double sr, int maxN)
     {
         rate = sr;
-        for (auto* v : { &b0, &b1, &b2, &b3, &b4, &b5, &rgBuf }) v->assign ((size_t) maxN, 0.f);
+        for (auto* v : { &b0, &b1, &b2, &b3, &b4, &b5, &rgBuf, &xw[0], &xw[1] }) v->assign ((size_t) maxN, 0.f);
         const double Q = juce::MathConstants<double>::sqrt2 * .5;
         for (int c = 0; c < 2; ++c) { gLo[c].set (1, 120, Q, sr); gHi[c].set (2, 120, Q, sr); mLo[c].set (1, 120, Q, sr); mHi[c].set (2, 120, Q, sr); }
         gHp.set (2, 18, 1.0, sr);
@@ -2092,7 +2307,7 @@ struct MasterBus
     }
     float kf (double tau) const { return (float) (1.0 - std::exp (-1.0 / (juce::jmax (1.0e-4, tau) * rate))); }
 
-    void process (float* L, float* R, int n, FxHost& fx, juce::int64 now)
+    void process (float* L, float* R, int n, FxHost& fx, juce::int64 now, XyBus* xyM = nullptr)
     {
         if ((int) b0.size() < n) return;
         const double sr = rate;
@@ -2118,8 +2333,12 @@ struct MasterBus
             for (int k = 0; k < D.nPeq; ++k) peqB[k].run (L, R, n, D.pt[k], D.pf[k], D.pq[k], D.pg[k], sr, .02f);
             gainRamp (L, R, n, peqOut, D.nPeq > 0 ? D.peqOut : 1.f, kf (.02));
         }
+        // v0.29.0 XY FX on the FORGE bus: dry → the filters; the effects join after them (the screen's busSMP.post = MASTER FX in)
+        float* xwL = xw[0].data(); float* xwR = xw[1].data();
+        const bool xyOn = xyM != nullptr && (int) xw[0].size() >= n && xyM->process (L, R, xwL, xwR, n, now);
         // master filter + the two extra filters (allpass at rest)
         for (int k = 0; k < 3; ++k) flt[k].run (L, R, n, D.ft[k], D.ff[k], D.fq[k], 0, sr, .02f);
+        if (xyOn) { juce::FloatVectorOperations::add (L, xwL, n); juce::FloatVectorOperations::add (R, xwR, n); }
         // MASTER FX
         fx.renderMaster (L, R, n, now);
         // bus comp: dry ×(1−MIX) + compressor × make-up × MIX
@@ -2410,6 +2629,35 @@ public:
         { const juce::SpinLock::ScopedLockType sl (mLock); mNext = d; mDirty.store (true); }
         mHave.store (true);
     }
+    // v0.29.0 facetNatXy {b: 0 SEND return | 1 FORGE bus, w: whenMs, dry:[v, tau], u:[[key, type, inV, inTau, outV, outTau, p0, tau0 … p3, tau3, crushA, roomId]…]}
+    //   type 0 ECHO · 1 REVERB · 2 LPF · 3 HPF · 4 FLANGER · 5 CRUSH · 6 GATE (see XyBus)
+    void setXy (const juce::var& v, std::function<const SampleBuf* (int)> getBuf)
+    {
+        const int b = (int) v["b"]; if (b < 0 || b > 1) return;
+        xyVar[b] = v; xyBuf = getBuf;
+        xy[b].setNext (parseXy (v, fx, getBuf));
+    }
+    static XyBusDesc parseXy (const juce::var& v, FxHost& fx, std::function<const SampleBuf* (int)> getBuf)
+    {
+        XyBusDesc d; d.whenMs = (double) v["w"];
+        if (auto* dr = v["dry"].getArray(); dr != nullptr && dr->size() >= 2) { d.dryT = (float) (double) (*dr)[0]; d.dryTau = (float) (double) (*dr)[1]; }
+        if (auto* U = v["u"].getArray())
+            for (auto& x : *U)
+            {
+                auto* a = x.getArray(); if (a == nullptr || a->size() < 16 || d.nU >= XyBusDesc::maxU) continue;
+                auto F = [&] (int k) { return (float) (double) (*a)[k]; };
+                auto& o = d.u[d.nU];
+                o.key = (int) (*a)[0]; o.type = juce::jlimit (0, 6, (int) (*a)[1]);
+                o.inT = F (2); o.inTau = F (3); o.outT = F (4); o.outTau = F (5);
+                for (int j = 0; j < 4; ++j) { o.pT[j] = F (6 + 2 * j); o.pTau[j] = F (7 + 2 * j); }
+                o.crushA = F (14);
+                const int rid = (int) (*a)[15];
+                if (o.type == 1) { o.room = rid > 0 ? fx.xyRoom (o.key, rid, getBuf) : nullptr; if (o.room == nullptr) continue; }
+                ++d.nU;
+            }
+        return d;
+    }
+
     // the master meter (peak since the last call, linear) and the bus comp's gain reduction (dB)
     float takeMasterPeak() { return mbus.peak.exchange (0.f); }
     float masterGr() const { return mbus.gr.load(); }
@@ -2571,7 +2819,9 @@ private:
         for (auto& t : tracks) { if (t.cx) t.cx->done.store (true); for (int k = 0; k < t.nFading; ++k) t.fading[k]->done.store (true); t.cx = nullptr; t.nFading = 0; t.nPend = 0; t.stripInit = false; t.dryNow = 1; }
         fx.prepare (rate, maxBlock * 2);
         mbus.prepare (rate, maxBlock * 2); mbus.first = true; mbus.T.room = nullptr;
+        for (auto& x : xy) x.prepare (rate, maxBlock * 2);
         if (mVar.isObject() && mBuf) { const juce::var v = mVar; const auto b = mBuf; setMasterDesc (v, b); }   // the glue room again at this rate
+        if (xyBuf) for (int k = 0; k < 2; ++k) if (xyVar[k].isObject()) { const juce::var v = xyVar[k]; const auto b = xyBuf; setXy (v, b); }
         sampleNow = 0; clkBase = -1;
     }
 
@@ -2579,7 +2829,7 @@ private:
     void renderBlock (float* const* outs, int numOut, int n, double audibleMs)
     {
         const double rate = sr.load();
-        if (n > maxBlock) { for (auto& t : tracks) { t.out.setSize (2, n); t.snd.setSize (2, n); } maxBlock = n; fx.prepare (rate, n); mbus.prepare (rate, n); }
+        if (n > maxBlock) { for (auto& t : tracks) { t.out.setSize (2, n); t.snd.setSize (2, n); } maxBlock = n; fx.prepare (rate, n); mbus.prepare (rate, n); for (auto& x : xy) x.grow (n); }
         const double off = haveClock.load() ? clockOff.load() : 0.0;
         // browser ms → engine sample
         auto toSample = [&] (double whenMs) -> juce::int64
@@ -2587,6 +2837,7 @@ private:
             const double appMs = whenMs - off;
             return sampleNow + (juce::int64) std::llround ((appMs - audibleMs) * rate / 1000.0);
         };
+        for (auto& x : xy) x.poll (sampleNow, n, toSample);
         if (const double w = rec.wantMs.exchange (-1); w >= 0) { rec.startAt = toSample (w); rec.frames.store (0); rec.backfill = rec.startAt < sampleNow; rec.active.store (true); }
 
         // new notes
@@ -2752,7 +3003,7 @@ private:
         {
             float* fr = R != nullptr ? R : scratchR.data();
             if (R == nullptr && (int) scratchR.size() < n) scratchR.resize ((size_t) n);
-            fx.render (sL, sR, sB, ns, L, R != nullptr ? R : scratchR.data(), n, sampleNow);
+            fx.render (sL, sR, sB, ns, L, R != nullptr ? R : scratchR.data(), n, sampleNow, &xy[0]);
             (void) fr;
         }
         if (mHave.load())   // v0.19.0 the screen's whole master path (facetNatMaster)
@@ -2765,7 +3016,7 @@ private:
             if (R == nullptr && (int) scratchR.size() < n) scratchR.resize ((size_t) n);
             float* RR = R != nullptr ? R : scratchR.data();
             if (R == nullptr) std::copy_n (L, n, RR);
-            mbus.process (L, RR, n, fx, sampleNow);
+            mbus.process (L, RR, n, fx, sampleNow, &xy[1]);
             rec.write (L, R, n, sampleNow);
             sampleNow += n;
             return;
@@ -3473,6 +3724,8 @@ private:
     std::atomic<double> sr { 48000.0 }, latMs { 0.0 }, clockOff { 0.0 };
     std::atomic<float> mGain { .8f };
     RecTake rec;
+    juce::var xyVar[2]; std::function<const SampleBuf* (int)> xyBuf;
+    XyBus xy[2];   // v0.29.0 XY FX: [0] SEND return, [1] FORGE bus
     MasterBus mbus; juce::SpinLock mLock; MasterDesc mNext; std::atomic<bool> mDirty { false }, mHave { false };
     juce::var mVar; std::function<const SampleBuf* (int)> mBuf;
     double clkBase = -1;   // smoothed app-clock time of sample 0 (removes the jitter of when the callback happens to run)
