@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.30.0 the DJ decks play in the app (facetNatDeck), EVOLVE's one-shots / tape stop / backspin too (facetNatShot), and a SEND cable
+//        back into the strip (engine 27)
 // 0.29.0 XY FX in the app: the XY pads' effects (ECHO, REVERB, LPF, HPF, FLANGER, CRUSH, GATE) on the SEND return and the FORGE bus,
 //        so JAM's XY and a moved XY pad no longer send every track back to the screen; SEND boards up to 32 slots / 8 outs (engine 26)
 // 0.28.0 FX-lock notes in the app: track i + 32 is track i's lane (all into the SEND board, its own insert / strip); 64 tracks; the EQ
@@ -440,7 +442,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.29.0',engine:26,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.30.0',engine:27,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -534,7 +536,8 @@ static const char* userScript = R"JS(
 //   facetNatTracks {t:[[i, vol, hz, send, board]], m}
 //   facetNatFx {on, kill, b:[…], m}  the SEND FX board(s) and the MASTER FX board — see FxHost in NativeEngine.h
 //   facetNatMaster {eq, peq, flt, bc, sg, glue, iso, sf, mg, soft}  the master path (see setMasterDesc)
-//   facetNatXy {b, w, dry, u}  the XY FX on the SEND return (b 0) or the FORGE bus (b 1) (engine 26, see setXy)
+//   facetNatXy {b, w, dry, u}  the XY FX on the SEND return (b 0), the FORGE bus (b 1) or a DJ deck (b 2–5, engine 27) (engine 26, see setXy)
+//   facetNatDeck {d, c, p}  a DJ deck's commands and strip;  facetNatShot {k, w, id, g, dur}  a one-shot on the FORGE bus (engine 27)
 //   facetNatCurve {k, d}       a wave-shaper curve for the circuit models (float32, base64), sent once
 //   facetNatFree {ids:[…]}     samples the screen no longer uses (old REVERB rooms) are dropped
 //   facetNatRec {on, w}         LIVE REC from browser time w / stop → facetNatRecData {i, n, sr, frames, dropped, d} (int16 stereo, base64, in pieces)
@@ -591,7 +594,16 @@ public:
         p.bytes.append (mo.getData(), mo.getDataSize());
         if (i + 1 < n) return;
         const int ch = juce::jlimit (1, 2, p.ch), len = p.len;
-        if (len > 0 && (int) p.bytes.getSize() >= ch * len * 4)
+        if ((int) v["f"] == 16 && len > 0 && (juce::int64) p.bytes.getSize() >= (juce::int64) ch * len * 2)   // 0.30.0 a DJ track: 16-bit, half the traffic
+        {
+            auto b = std::make_unique<facet::SampleBuf>(); b->sampleRate = p.sr > 0 ? p.sr : 48000.0; b->data.setSize (ch, len);
+            auto* f = static_cast<const juce::int16*> (p.bytes.getData());
+            for (int c = 0; c < ch; ++c) { float* d = b->data.getWritePointer (c); const auto* q = f + (size_t) c * (size_t) len; for (int k = 0; k < len; ++k) d[k] = q[k] / 32767.f; }
+            bufs[id] = std::move (b);
+            auto* o = new juce::DynamicObject(); o->setProperty ("id", id);
+            if (emit) emit ("facetNatHave", juce::var (o));
+        }
+        else if (len > 0 && (int) p.bytes.getSize() >= ch * len * 4)
         {
             auto b = std::make_unique<facet::SampleBuf>();
             b->sampleRate = p.sr > 0 ? p.sr : 48000.0;
@@ -828,6 +840,10 @@ public:
         engine->setXy (v, [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
     }
 
+    std::function<const facet::SampleBuf* (int)> bufOf() { return [this] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); }; }
+    void onDeck (const juce::var& v) { if (engine != nullptr) engine->deckVar (v, bufOf()); }   // v0.30.0 facetNatDeck
+    void onShot (const juce::var& v) { if (engine != nullptr) engine->shotVar (v, bufOf()); }   // v0.30.0 facetNatShot
+
     void onPing (const juce::var& v)
     {
         auto* o = new juce::DynamicObject();
@@ -952,6 +968,8 @@ public:
                      .withEventListener ("facetNatFx",     [this] (juce::var v) { nat.onFx (v); })
                      .withEventListener ("facetNatMaster", [this] (juce::var v) { nat.onMaster (v); })
                      .withEventListener ("facetNatXy", [this] (juce::var v) { nat.onXy (v); })
+                     .withEventListener ("facetNatDeck", [this] (juce::var v) { nat.onDeck (v); })
+                     .withEventListener ("facetNatShot", [this] (juce::var v) { nat.onShot (v); })
                      .withEventListener ("facetNatOut", [this] (juce::var v) { nat.onOut (v); })
                      .withEventListener ("facetNatOpenSound", [] (juce::var)   // OUTPUT: open the Mac's sound settings (0.27.0)
                          { if (! juce::URL ("x-apple.systempreferences:com.apple.Sound-Settings.extension").launchInDefaultBrowser())
