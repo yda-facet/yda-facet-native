@@ -42,6 +42,42 @@ int main (int argc, char** argv)
         juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
         return 0;
     }
+    // --xy <desc.json> <in.f32 stereo interleaved> <out.f32>: one XY bus alone (app 0.29.0); desc.json {buffers, ev:[{at: sample, d: facetNatXy}]}
+    //   out = dry + effects (like the SEND return's bus)
+    if (argc >= 5 && juce::String (argv[1]) == "--xy")
+    {
+        auto js = juce::JSON::parse (juce::File (argv[2]));
+        std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+        if (auto* bl = js["buffers"].getArray())
+            for (auto& b : *bl)
+            {
+                juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb);
+                const int ch = b["ch"], len = b["len"];
+                auto sb = std::make_unique<facet::SampleBuf>(); sb->sampleRate = b["sr"]; sb->data.setSize (ch, len);
+                for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
+                bufs[(int) b["id"]] = std::move (sb);
+            }
+        auto gb = [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); };
+        const double rate = 48000; const int B = 128;
+        facet::FxHost fx; fx.prepare (rate, B);
+        auto xb = std::make_unique<facet::XyBus>(); xb->prepare (rate, B);
+        struct Ev { juce::int64 at; facet::XyBusDesc d; };
+        std::vector<Ev> evs;
+        if (auto* el = js["ev"].getArray()) for (auto& e : *el) evs.push_back ({ (juce::int64) (double) e["at"], facet::NativeEngine::parseXy (e["d"], fx, gb) });
+        juce::MemoryBlock in; juce::File (argv[3]).loadFileAsData (in);
+        const float* x = static_cast<const float*> (in.getData()); const int N = (int) (in.getSize() / 8);
+        std::vector<float> L ((size_t) B), R ((size_t) B), wl ((size_t) B), wr ((size_t) B); juce::MemoryOutputStream mo; size_t ei = 0;
+        for (int p = 0; p < N; p += B)
+        {
+            const int n = juce::jmin (B, N - p);
+            if (ei < evs.size() && evs[ei].at < p + n) { for (int k = 0; k < evs[ei].d.nU; ++k) evs[ei].d.u[k].unit = xb->unitFor (evs[ei].d.u[k].key, evs[ei].d.u[k].type); xb->pend = evs[ei].d; xb->havePend = true; xb->pendAt = evs[ei].at; ++ei; }   // tests keep events a block apart
+            for (int i = 0; i < n; ++i) { L[(size_t) i] = x[2 * (p + i)]; R[(size_t) i] = x[2 * (p + i) + 1]; }
+            if (xb->process (L.data(), R.data(), wl.data(), wr.data(), n, p)) for (int i = 0; i < n; ++i) { L[(size_t) i] += wl[(size_t) i]; R[(size_t) i] += wr[(size_t) i]; }
+            for (int i = 0; i < n; ++i) { mo.write (&L[(size_t) i], 4); mo.write (&R[(size_t) i], 4); }
+        }
+        juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
+        return 0;
+    }
     // --master <desc.json> <in.f32 stereo interleaved> <out.f32>: the master path alone (app 0.19.0); desc.json {buffers, master, fx}
     if (argc >= 5 && juce::String (argv[1]) == "--master")
     {
