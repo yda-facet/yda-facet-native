@@ -15,6 +15,8 @@
 // 0.9.0  loop bake: a track left alone records two takes of its loop and plays them instead of computing (fader, EQ, comp, SEND stay live)
 // 0.10.0 the four LFOs (PITCH, CUTOFF, AMP, PAN — waves, PHASE, FREE, S&H) play in the app
 // 0.11.0 CHAOS SHRED and WARP in the app (the browser's 2x oversampled shaper and band-limited oscillators, measured); the screen can rest
+// 0.33.0 long rooms are computed in small pieces (no more spike every 0.09 s), the hand-over between cores can no longer lose a job,
+//        tiny numbers count as zero, and the screen gets the engine's real load and dropouts (facetNatStat pa / pt / over / gaps; facetSaved)
 // 0.32.0 DRIVE / FOLD run through the browser's 2x oversampled shapers (they were rough on bright sounds); the screen can look at and capture
 //        the app's sound: spectra, scopes, track meters, the visuals (facetNatTap) and LAB's SKIP BACK (facetNatBack) (engine 29)
 // 0.31.0 the last sounds of the screen: a swapped / JAM sound with a strip of its own (its own lane, 128 tracks), CHOP SHAPE with drive, ACID
@@ -446,7 +448,7 @@ static const char* userScript = R"JS(
   var B=function(){return window.__JUCE__&&window.__JUCE__.backend};
   var send=function(id,o){var b=B();if(b)b.emitEvent(id,o)};
   var on=function(id,f){var b=B();if(b)b.addEventListener(id,f)};
-  window.__FACET_NATIVE__={shell:'0.32.0',engine:29,send:send,on:on};
+  window.__FACET_NATIVE__={shell:'0.33.0',engine:30,send:send,on:on};
   /* ---- Web MIDI stand-in ---- */
   if(!navigator.requestMIDIAccess){
     var MI=new Map(),MO=new Map(),acc=null,ready=null,res=null,q=[],qt=false;
@@ -983,6 +985,12 @@ private:
         o->setProperty ("xruns", engine->xruns());
         o->setProperty ("load", engine->renderLoad());
         o->setProperty ("helpers", engine->helpersOn());
+        {   // 0.33.0 share of a block per part [notes, tracks, SEND, master, all]: average, worst since the last message; late blocks
+            juce::Array<juce::var> a, t; auto& P = engine->prof;
+            for (int k = 0; k < facet::NativeEngine::Prof::nP; ++k) { a.add (std::round (P.avg[k].load() * 1000.f) / 1000.0); t.add (std::round (P.top[k].exchange (0) * 1000.f) / 1000.0); }
+            o->setProperty ("pa", a); o->setProperty ("pt", t);
+            o->setProperty ("over", P.over.load()); o->setProperty ("near", P.near.load()); o->setProperty ("gaps", P.gaps.load()); o->setProperty ("buf", engine->bufferSize());
+        }
         emit ("facetNatStat", juce::var (o));
     }
 
@@ -1300,11 +1308,13 @@ private:
         chooser = std::make_unique<juce::FileChooser> ("Save", start);
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
                                 | juce::FileBrowserComponent::warnAboutOverwriting,
-                              [tmp] (const juce::FileChooser& fc)
+                              [this, tmp] (const juce::FileChooser& fc)
                               {
                                   auto dest = fc.getResult();
-                                  if (dest != juce::File{})
-                                      tmp->getFile().copyFileTo (dest);
+                                  const bool picked = dest != juce::File{}, ok = picked && tmp->getFile().copyFileTo (dest);
+                                  auto* o = new juce::DynamicObject();   // 0.33.0 the screen says "saved" only when it was
+                                  o->setProperty ("ok", ok); o->setProperty ("err", picked && ! ok); o->setProperty ("name", dest.getFileName());
+                                  browser.emitEventIfBrowserIsVisible ("facetSaved", juce::var (o));
                               });
     }
 
