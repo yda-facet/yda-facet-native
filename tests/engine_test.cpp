@@ -207,6 +207,7 @@ int main (int argc, char** argv)
             if (js["plate"].isObject()) eng.plateVar (js["plate"], gb);
             if (js["clicks"].isObject()) eng.clickVar (js["clicks"]);
         }
+        std::vector<int> tk; if (auto* a = js["taps"].getArray()) { for (auto& x : *a) tk.push_back ((int) x); eng.setTaps (tk, true); }
         if (js.hasProperty ("fx")) eng.setFx (js["fx"], [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (auto* eqs = js["eq"].getArray())
             for (auto& q : *eqs)
@@ -300,6 +301,12 @@ int main (int argc, char** argv)
             for (juce::int64 f = 0; f < F; ++f) { const int16_t* d = eng.recBlock ((int) (f / facet::RecTake::blockFrames)) + 2 * (f % facet::RecTake::blockFrames); ro.write (d, 4); }
             juce::File (juce::String (argv[3]) + ".rec").replaceWithData (ro.getData(), ro.getDataSize());
             std::cout << "rec frames " << F << " done " << eng.recDone() << " dropped " << eng.recDropped() << std::endl;
+        }
+        if (! tk.empty())   // the taps at the end, and SKIP BACK against the output itself
+        {
+            for (int k : tk) { const auto w = eng.readTap (k); juce::File (juce::String (argv[3]) + ".tap" + juce::String (k)).replaceWithData (w.data(), w.size() * 4); }
+            const auto b = eng.lastOutput(); juce::File (juce::String (argv[3]) + ".back").replaceWithData (b.data(), b.size() * 2);
+            std::cout << "peaks"; for (int t = 0; t < 32; ++t) std::cout << " " << eng.takeTrackPeak (t); std::cout << std::endl;
         }
         juce::MemoryOutputStream mo;
         for (int k = 0; k < out.getNumSamples(); ++k) for (int c = 0; c < 2; ++c) { float x = out.getSample (c, k); mo.write (&x, 4); }
