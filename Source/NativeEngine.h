@@ -78,6 +78,9 @@ struct Recipe
     int ldMode = -1; float ldRes = .3f, ldDrive = 1, ldDet = 0, ldAcc = 1;
     // stacked filters (0.23.0): the other filter types switched on, in order — 1 LP, 2 HP, 3 BP (biquad + level) or 8 LADDER / 9 ACID
     struct XFilt { int type = 0; float fc = 20000, fStart = 0, fTau = .01f, q = .7f, comp = 1, res = .3f, drive = 1; };
+    // CHOP SHAPE (0.31.0): the slice as 5 frequency bands inside ONE note, each read from its own start (seconds) and summed before the
+    // envelope, so drive, ACID and a synth on the same note hear the whole slice (nBd 0: a plain sample)
+    int nBd = 0; double bdS[5] {};
     XFilt xf[4]; int nXf = 0;   // CHOKE GROUP (0.23.0): this note cuts the last note of these other tracks
     int nid = 0;                  // KEY (engine 14): the note's id, so a key-up can release it (0: not released from outside)
     // shapers
@@ -1021,8 +1024,8 @@ public:
         build (v);
     }
 
-    int boardOf (int t) const { return t >= 0 && t < 64 ? trackBoard[t].load() : -1; }
-    void setTrackBoard (int t, int id) { if (t >= 0 && t < 64) trackBoard[t].store (id); }
+    int boardOf (int t) const { return t >= 0 && t < 128 ? trackBoard[t].load() : -1; }
+    void setTrackBoard (int t, int id) { if (t >= 0 && t < 128) trackBoard[t].store (id); }
 
     // audio thread: sends[t] (stereo, n) for each track that sent something this block; L/R: the mix before the master
     void render (const float* const* sendL, const float* const* sendR, const int* sendBoard, int nSend, float* L, float* R, int n, juce::int64 now, XyBus* xyS = nullptr)
@@ -1874,7 +1877,7 @@ private:
     std::vector<float> clipDl[2]; int clipW = 0; Os2xShaper retOs[2];
     juce::int64 retQuiet = 0; bool retLive = true;
     float ret = 1, byp = 0, retPeak = 0, closeTau = .05f; juce::int64 offSince = -1; bool retClosed = false;
-    std::atomic<int> trackBoard[64] {};   // 0.28.0: 32–63 are the tracks' FX-lock lanes
+    std::atomic<int> trackBoard[128] {};   // 0.28.0: 32–63 are the tracks' FX-lock lanes
 public:
     void resetTrackBoards() { for (auto& t : trackBoard) t.store (-1); }
 };
@@ -1902,6 +1905,7 @@ struct Voice
     int lat = 0;                  // the browser's 2x-oversampled shaper is heard 128 samples later; matched so timing is the same
     Biquad filt, vt, shelf;
     double fcur = 0, fCoef = 0, clkPos = 0, fmMul = 1;
+    double bp[5] {}; Biquad bLo[5], bHi[5];   // CHOP SHAPE bands: read positions and filters
     LadderState ld, xld[4]; Biquad xbq[4]; double xfc[4] {};   // ladder states (main + stacked), stacked biquads and their cutoffs
     float pan0 = 0;                 // the note's own pan (the PAN LFO moves around it)
     float gl = 1, gr = 1, xl = 0, xr = 0;   // StereoPanner gains (gl/gr) and cross terms for stereo sources
@@ -2187,11 +2191,12 @@ struct Track
     std::vector<Dirt> dirt = std::vector<Dirt> ((size_t) maxVoices);   // DIRT shaper state and curve per voice slot (on the heap)
     std::atomic<float> vol { .9f }, hz { 10.f }, wet { 0.f };
     float volNow = .9f, hzNow = -1, wetNow = 0;
-    bool wasBusy = false, sending = false;
+    bool wasBusy = false, sending = false, used = false;   // used: a lane that has played at least one note
     juce::AudioBuffer<float> snd;   // what goes to the SEND board this block
     // strip (LOW / HIGH, RING, CHAOS): settings from the message thread under the lock; CHAOS stages arrive as timed events
     juce::SpinLock stripLock; StripSet stripNext; std::atomic<bool> stripDirty { false }; std::atomic<bool> stripWant { false };
-    StripSet stripT; bool stripOn = false, stripInit = false; float loNow = 0, hiNow = 0, ringNow = 0, rhzNow = 20; double ringPh = 0;
+    StripSet stripT; bool stripOn = false, stripInit = false; float loNow = 0, hiNow = 0, ringNow = 0, rhzNow = 20; double ringPh = 0; juce::int64 ringAt = -1;   // ringAt: a SWAP lane's RING starts with its note, as the screen's per-note one
+   
     Biquad loBq, hiBq; float dryNow = 1;
     CxChain* cx = nullptr; CxChain* fading[8] {}; bool fadingOld[8] {}; int nFading = 0;
     CxEvent pend[8] {}; juce::int64 pendAt[8] {}; int nPend = 0;
@@ -2268,13 +2273,13 @@ struct GlideBq
 // meters) and sends every command with the moment it was meant for; a start or a jump that arrives late catches up at once, and the
 // screen's position is compared now and then so the two never drift apart.
 struct DeckCmd { int d = 0, t = 0; double whenMs = 0, a = 0, b = 0; bool on = false, brake = false; const SampleBuf* buf = nullptr; };   // t: 0 load 1 play 2 seek 3 rate 4 scratch 5 loop 6 sync
-struct DeckParams { float eq[3] {}, lpF = 22000, lpQ = .8f, hpF = 10, hpQ = .8f, fader = .6f, xf = 1; };
+struct DeckParams { float eq[3] {}, lpF = 22000, lpQ = .8f, hpF = 10, hpQ = .8f, fader = .6f, xf = 1, cue = 0; };
 struct Deck
 {
     const SampleBuf* buf = nullptr;
     double pos = 0, v = 0, rate = 1, sr0 = 0, la = 0, lb = 0, pend = -1, slew = 0, err = 0; int slewN = 0, errN = 0;
     bool play = false, brk = false, scr = false, lon = false; double g = 1;
-    DeckParams T; float fader = .6f, xf = 1;
+    DeckParams T; float fader = .6f, xf = 1, cue = 0;
     GlideBq eq[3], lp, hp; XyBus xy; juce::int64 quiet = 1 << 30;
     std::vector<float> a, b, wl, wr;
 
@@ -2345,8 +2350,8 @@ struct DeckBox
         for (auto& x : d) x.xy.poll (0, 0, toSample);
         if (pd.load()) { const juce::SpinLock::ScopedTryLockType sl (pl); if (sl.isLocked()) { for (int k = 0; k < 4; ++k) d[k].T = pn[k]; pd.store (false); } }
     }
-    // adds the decks to L/R
-    void render (float* L, float* R, int n, juce::int64 now)
+    // adds the decks to L/R, and what the headphones hear (before the fader) to cL/cR
+    void render (float* L, float* R, int n, juce::int64 now, float* cL = nullptr, float* cR = nullptr)
     {
         for (int k = 0; k < 4; ++k)
         {
@@ -2378,6 +2383,7 @@ struct DeckBox
             D.hp.run (a, b, n, 2, D.T.hpF, D.T.hpQ, 0, rate, .012f);
             if (D.xy.process (a, b, D.wl.data(), D.wr.data(), n, now)) for (int j = 0; j < n; ++j) { a[j] += D.wl[(size_t) j]; b[j] += D.wr[(size_t) j]; }
             float pk = 0; const float kg = XyBus::kf (.012, rate);
+            if (D.cue > 1.0e-5f || D.T.cue > 0) { const float kc = XyBus::kf (.01, rate); for (int j = 0; j < n; ++j) { if (cL != nullptr) { cL[j] += a[j] * D.cue; cR[j] += b[j] * D.cue; } D.cue += (D.T.cue - D.cue) * kc; } }
             for (int j = 0; j < n; ++j)
             {
                 pk = juce::jmax (pk, std::abs (a[j]), std::abs (b[j]));
@@ -2444,6 +2450,138 @@ struct ShotBox
         }
     }
     void feed (const float* L, const float* R, int n) { for (int i = 0; i < n; ++i) { tap[(size_t) tw] = (L[i] + R[i]) * .5f; tw = (tw + 1) & (N - 1); } }
+};
+
+// SCRATCH window (0.31.0, engine 28): one record on the FORGE bus — the deck's player alone and the CUT gate (1.5 ms), as the screen's window
+// builds it. The screen keeps a silent copy that only tells where the record is.
+struct PlateBox
+{
+    Deck D; double rate = 48000; float gate = 1, gateT = 1;
+    juce::AbstractFifo fifo { 256 }; DeckCmd ring[256];
+    struct Wait { DeckCmd c; juce::int64 at; }; Wait wait[256]; int nWait = 0;
+    void prepare (double sr) { rate = sr; }
+    void push (const DeckCmd& c) { int s1, n1, s2, n2; fifo.prepareToWrite (1, s1, n1, s2, n2); if (n1 + n2 > 0) ring[n1 > 0 ? s1 : s2] = c; fifo.finishedWrite (n1 + n2 > 0 ? 1 : 0); }
+    bool live() const { return nWait > 0 || (D.buf != nullptr && D.moving()); }
+    template <typename TS> void poll (TS&& toSample)
+    {
+        int s1, n1, s2, n2; fifo.prepareToRead (fifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k) if (nWait < 256) { const auto& c = ring[k < n1 ? s1 + k : s2 + k - n1]; wait[nWait++] = { c, toSample (c.whenMs) }; }
+        fifo.finishedRead (n1 + n2);
+    }
+    void add (float* L, float* R, int n, juce::int64 now)
+    {
+        const float kg = (float) (1.0 - std::exp (-1.0 / (.0015 * rate))); int w = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            for (; w < nWait && wait[w].at <= now + i; ++w)
+            {
+                const auto& c = wait[w].c;
+                if (c.t == 7) gateT = (float) c.a;
+                else if (c.t == 0) { D.run (c, 0, 1.0, rate); D.scr = false; D.g = 1; gate = gateT = 1; }
+                else D.run (c, 0, D.buf != nullptr ? D.buf->sampleRate / rate : 1.0, rate);
+            }
+            gate += (gateT - gate) * kg;
+            if (D.buf == nullptr || ! D.moving()) { D.v = 0; continue; }
+            float l, r; D.step (D.buf->sampleRate / rate, l, r); L[i] += l * gate; R[i] += r * gate;
+        }
+        for (int k = w; k < nWait; ++k) wait[k - w] = wait[k];
+        nWait -= w;
+    }
+};
+
+// METRONOME (0.31.0): the screen's click, straight to the output — after the master and after LIVE REC, so it is never recorded
+struct ClickEv { double whenMs = 0; bool acc = false; };
+struct ClickBox
+{
+    double rate = 48000; juce::AbstractFifo fifo { 64 }; ClickEv ring[64];
+    struct V { bool on = false, acc = false; juce::int64 at = 0; } v[16];
+    void prepare (double sr) { rate = sr; for (auto& x : v) x.on = false; }
+    void push (const ClickEv& e) { int s1, n1, s2, n2; fifo.prepareToWrite (1, s1, n1, s2, n2); if (n1 + n2 > 0) ring[n1 > 0 ? s1 : s2] = e; fifo.finishedWrite (n1 + n2 > 0 ? 1 : 0); }
+    template <typename TS> void poll (juce::int64 now, TS&& toSample)
+    {
+        int s1, n1, s2, n2; fifo.prepareToRead (fifo.getNumReady(), s1, n1, s2, n2);
+        for (int k = 0; k < n1 + n2; ++k)
+        {
+            const auto& e = ring[k < n1 ? s1 + k : s2 + k - n1]; const auto at = toSample (e.whenMs);
+            if (at < now - (juce::int64) (.1 * rate)) continue;   // far too late to be a beat
+            for (auto& x : v) if (! x.on) { x.on = true; x.acc = e.acc; x.at = juce::jmax (now, at); break; }
+        }
+        fifo.finishedRead (n1 + n2);
+    }
+    void add (float* L, float* R, int n, juce::int64 now)
+    {
+        for (auto& x : v)
+        {
+            if (! x.on || x.at >= now + n) continue;
+            for (int i = (int) juce::jmax ((juce::int64) 0, x.at - now); i < n; ++i)
+            {
+                const double t = (double) (now + i - x.at) / rate; if (t >= .12) { x.on = false; break; }
+                const double g = t < .001 ? .7 * t / .001 : t < .002 ? .7 : .7 * std::exp (-(t - .002) / .016);
+                const float y = (float) (std::sin (juce::MathConstants<double>::twoPi * (x.acc ? 1760.0 : 1100.0) * t) * g * .45);
+                L[i] += y; if (R != nullptr) R[i] += y;
+            }
+        }
+    }
+};
+
+// HEADPHONE CUE (0.31.0): the DJ cue on a second output device. The main callback writes the cue mix into a ring; the second device
+// reads it at its own pace — its clock is never quite the same, so the reading speed is nudged (up to 0.3 %) to keep the distance.
+struct CueRing
+{
+    static constexpr int N = 65536;
+    std::vector<float> b[2] = { std::vector<float> ((size_t) N), std::vector<float> ((size_t) N) };
+    std::atomic<juce::int64> w { 0 }; std::atomic<double> inRate { 48000 }; std::atomic<int> inBlock { 256 };
+    double pos = -1, fill = 0; int restarts = 0;
+    void write (const float* L, const float* R, int n)
+    {
+        auto k = w.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i, ++k) { b[0][(size_t) (k & (N - 1))] = L[i]; b[1][(size_t) (k & (N - 1))] = R[i]; }
+        inBlock.store (n); w.store (k, std::memory_order_release);
+    }
+    void read (float* L, float* R, int n, double outRate)
+    {
+        const double base = inRate.load() / outRate, target = 2.0 * juce::jmax ((double) inBlock.load(), n * base) + 256, have = (double) w.load (std::memory_order_acquire);
+        auto silent = [&] { std::fill_n (L, n, 0.f); if (R != nullptr) std::fill_n (R, n, 0.f); };
+        if (pos < 0) { if (have < target + 4) { silent(); return; } pos = have - target; fill = target; }
+        const double d = have - pos;
+        if (d < n * base * 1.01 + 4 || d > target * 6) { pos = -1; ++restarts; silent(); return; }
+        fill += (d - fill) * .02; const double r = base * (1.0 + juce::jlimit (-.003, .003, (fill - target) / target * .02));
+        for (int i = 0; i < n; ++i, pos += r)
+        {
+            const auto k = (juce::int64) pos; const float f = (float) (pos - (double) k);
+            for (int c = 0; c < 2; ++c)
+            {
+                float* o = c ? R : L; if (o == nullptr) continue;
+                auto q = [&] (juce::int64 j) { return b[c][(size_t) (j & (N - 1))]; };
+                const float y0 = q (k - 1), y1 = q (k), y2 = q (k + 1), y3 = q (k + 2);   // 4-point Hermite
+                o[i] = ((.5f * (y3 - y0) + 1.5f * (y1 - y2)) * f + (y0 - 2.5f * y1 + 2 * y2 - .5f * y3)) * f * f + .5f * (y2 - y0) * f + y1;
+            }
+        }
+    }
+};
+struct CueOut final : public juce::AudioIODeviceCallback
+{
+    juce::AudioDeviceManager dev; CueRing ring; std::atomic<bool> on { false }, right { false }; juce::String want; double rate = 48000;
+    ~CueOut() override { close(); }
+    void close() { if (want.isEmpty()) return; on.store (false); dev.removeAudioCallback (this); dev.closeAudioDevice(); want = {}; }
+    juce::String open (const juce::String& name)
+    {
+        close(); if (name.isEmpty()) return {};
+        juce::AudioDeviceManager::AudioDeviceSetup st; st.outputDeviceName = name; st.useDefaultInputChannels = false; st.useDefaultOutputChannels = true;
+        auto err = dev.initialise (0, 2, nullptr, false, name, &st);
+        if (err.isEmpty() && ! ok (name)) err = "device not available";
+        if (err.isNotEmpty()) { dev.closeAudioDevice(); return err; }
+        want = name; on.store (true); dev.addAudioCallback (this); return {};
+    }
+    bool ok (const juce::String& n) { auto* d = dev.getCurrentAudioDevice(); return d != nullptr && d->getName() == n; }
+    // never on another device than the one picked: if it goes away, the cue must not come out of the speakers
+    void audioDeviceAboutToStart (juce::AudioIODevice* d) override { rate = d->getCurrentSampleRate(); ring.pos = -1; right.store (d->getName() == want); }
+    void audioDeviceStopped() override {}
+    void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* o, int nO, int n, const juce::AudioIODeviceCallbackContext&) override
+    {
+        for (int c = 0; c < nO; ++c) if (o[c]) juce::FloatVectorOperations::clear (o[c], n);
+        if (on.load() && right.load() && nO > 0 && o[0] != nullptr) ring.read (o[0], nO > 1 ? o[1] : nullptr, n, rate);
+    }
 };
 
 struct MasterBus
@@ -2513,7 +2651,7 @@ struct MasterBus
     }
     float kf (double tau) const { return (float) (1.0 - std::exp (-1.0 / (juce::jmax (1.0e-4, tau) * rate))); }
 
-    void process (float* L, float* R, int n, FxHost& fx, juce::int64 now, XyBus* xyM = nullptr, DeckBox* decks = nullptr, ShotBox* shots = nullptr)
+    void process (float* L, float* R, int n, FxHost& fx, juce::int64 now, XyBus* xyM = nullptr, DeckBox* decks = nullptr, ShotBox* shots = nullptr, PlateBox* plate = nullptr, float* cL = nullptr, float* cR = nullptr)
     {
         if ((int) b0.size() < n) return;
         const double sr = rate;
@@ -2522,7 +2660,7 @@ struct MasterBus
         {
             float inPk = 0;
             for (int i = 0; i < n; ++i) inPk = juce::jmax (inPk, std::abs (L[i]), std::abs (R[i]));
-            if (inPk < 1.0e-7f && quietOut > (juce::int64) (2 * sr) && ! first && ! (decks != nullptr && decks->live()) && ! (shots != nullptr && shots->live())) { std::fill_n (L, n, 0.f); std::fill_n (R, n, 0.f); quietOut += n; return; }
+            if (inPk < 1.0e-7f && quietOut > (juce::int64) (2 * sr) && ! first && ! (decks != nullptr && decks->live()) && ! (shots != nullptr && shots->live()) && ! (plate != nullptr && plate->live())) { std::fill_n (L, n, 0.f); std::fill_n (R, n, 0.f); quietOut += n; return; }
         }
         if (first) { peqOut = D.peqOut; bcD = D.bcOn ? 1 - D.bcMix : 1; bcW = D.bcOn ? D.bcMix : 0; sg = D.sg; isoIn = D.chain ? 1.f : 0.f; byp = 1 - isoIn; for (int k = 0; k < 3; ++k) isoG[k] = D.iso[k]; mg = D.mg; sfG = D.sf[18]; first = false; }
         // SMP EQ
@@ -2540,6 +2678,7 @@ struct MasterBus
             gainRamp (L, R, n, peqOut, D.nPeq > 0 ? D.peqOut : 1.f, kf (.02));
         }
         if (shots != nullptr) shots->add (L, R, n, now);   // v0.30.0
+        if (plate != nullptr) plate->add (L, R, n, now);   // v0.31.0 the SCRATCH window
         // v0.29.0 XY FX on the FORGE bus: dry → the filters; the effects join after them (the screen's busSMP.post = MASTER FX in)
         float* xwL = xw[0].data(); float* xwR = xw[1].data();
         const bool xyOn = xyM != nullptr && (int) xw[0].size() >= n && xyM->process (L, R, xwL, xwR, n, now);
@@ -2589,7 +2728,7 @@ struct MasterBus
                 L[i] = gHp.run (0, a * 3) + oL[i]; R[i] = gHp.run (1, b * 3) + oR[i];
             }
         }
-        if (decks != nullptr) decks->render (L, R, n, now);   // v0.30.0 the DJ decks join here
+        if (decks != nullptr) decks->render (L, R, n, now, cL, cR);   // v0.30.0 the DJ decks join here
         // DJ isolator + touch filters (while the mixer shows) · bypass
         {
             const float tIn = D.chain ? 1.f : 0.f, k8 = kf (.008), kI = kf (.012);
@@ -2715,8 +2854,10 @@ class NativeEngine final : public juce::AudioIODeviceCallback
 public:
     // 0.28.0 64: track i + 32 is track i's FX-lock lane (notes that go 100 % into the SEND board, through their own insert and strip,
     // like the screen's second path padVF). A lane and its track choke, release and take the XY pad together.
-    static constexpr int numTracks = 64;
-    static int sibling (int t) { return t < 32 ? t + 32 : t - 32; }
+    // 0.31.0 128: + 64 is its SWAP lane (a swapped sound, a step's own synth or JAM with LOW / HIGH, RING or CHAOS of its own: the lane has
+    // that note's strip), + 96 the same for an FX-lock note. The four of a track choke, release and take the XY pad together.
+    static constexpr int numTracks = 128, numLanes = 4;
+    static int fam (int t, int k) { return (t & 31) + 32 * k; }
 
     NativeEngine()
     {
@@ -2755,6 +2896,7 @@ public:
     void stop()
     {
         if (! running) return;
+        cue.close();
         device.removeAudioCallback (this);
         device.closeAudioDevice();
         running = false;
@@ -2854,7 +2996,7 @@ public:
         if (auto* p = v["p"].getArray(); p != nullptr && p->size() >= 9)
         {
             auto F = [&] (int k) { return (float) (double) (*p)[k]; };
-            DeckParams q; for (int k = 0; k < 3; ++k) q.eq[k] = F (k); q.lpF = F (3); q.lpQ = F (4); q.hpF = F (5); q.hpQ = F (6); q.fader = F (7); q.xf = F (8);
+            DeckParams q; for (int k = 0; k < 3; ++k) q.eq[k] = F (k); q.lpF = F (3); q.lpQ = F (4); q.hpF = F (5); q.hpQ = F (6); q.fader = F (7); q.xf = F (8); q.cue = p->size() > 9 ? F (9) : 0.f;
             decks.setParams (d, q);
         }
         if (auto* cs = v["c"].getArray())
@@ -2873,6 +3015,23 @@ public:
         if (e.kind == 0) { e.buf = getBuf ((int) v["id"]); if (e.buf == nullptr) return; }
         shots.push (e);
     }
+    // v0.31.0 facetNatPlate {c:[[t, whenMs, a, b, on, brake, bufId]…]} the SCRATCH window (t as a deck's, 7: the CUT gate = a)
+    void plateVar (const juce::var& v, std::function<const SampleBuf* (int)> getBuf)
+    {
+        if (auto* cs = v["c"].getArray())
+            for (auto& e : *cs)
+            {
+                auto* a = e.getArray(); if (a == nullptr || a->size() < 7) continue;
+                DeckCmd c; c.t = (int) (*a)[0]; c.whenMs = (double) (*a)[1]; c.a = (double) (*a)[2]; c.b = (double) (*a)[3]; c.on = (int) (*a)[4] != 0; c.brake = (int) (*a)[5] != 0;
+                if (c.t == 0) c.buf = getBuf ((int) (*a)[6]);
+                plate.push (c);
+            }
+    }
+    // v0.31.0 facetNatClick {c:[[whenMs, accent]…]} the metronome
+    void clickVar (const juce::var& v) { if (auto* cs = v["c"].getArray()) for (auto& e : *cs) if (auto* a = e.getArray(); a != nullptr && a->size() >= 2) clicks.push ({ (double) (*a)[0], (int) (*a)[1] != 0 }); }
+    // v0.31.0 the headphone cue's mix: decks, master, level
+    void setCueMix (float c, float m, float v) { cueT[0].store (c); cueT[1].store (m); cueT[2].store (v); }
+    juce::StringArray outputNames() { if (auto* t = device.getCurrentDeviceTypeObject()) { t->scanForDevices(); return t->getDeviceNames (false); } return {}; }
     static XyBusDesc parseXy (const juce::var& v, FxHost& fx, std::function<const SampleBuf* (int)> getBuf)
     {
         XyBusDesc d; d.whenMs = (double) v["w"];
@@ -3056,7 +3215,7 @@ private:
         fx.prepare (rate, maxBlock * 2);
         mbus.prepare (rate, maxBlock * 2); mbus.first = true; mbus.T.room = nullptr;
         for (auto& x : xy) x.prepare (rate, maxBlock * 2);
-        decks.prepare (rate, maxBlock * 2); shots.prepare (rate);
+        decks.prepare (rate, maxBlock * 2); shots.prepare (rate); plate.prepare (rate); clicks.prepare (rate); for (auto& c : cueB) c.assign ((size_t) maxBlock * 2, 0.f);
         if (mVar.isObject() && mBuf) { const juce::var v = mVar; const auto b = mBuf; setMasterDesc (v, b); }   // the glue room again at this rate
         if (xyBuf) for (int k = 0; k < 6; ++k) if (xyVar[k].isObject()) { const juce::var v = xyVar[k]; const auto b = xyBuf; setXy (v, b); }
         sampleNow = 0; clkBase = -1;
@@ -3075,7 +3234,7 @@ private:
             return sampleNow + (juce::int64) std::llround ((appMs - audibleMs) * rate / 1000.0);
         };
         for (auto& x : xy) x.poll (sampleNow, n, toSample);
-        decks.poll (toSample); shots.poll (sampleNow, toSample);
+        decks.poll (toSample); shots.poll (sampleNow, toSample); plate.poll (toSample); clicks.poll (sampleNow, toSample);
         if (const double w = rec.wantMs.exchange (-1); w >= 0) { rec.startAt = toSample (w); rec.frames.store (0); rec.backfill = rec.startAt < sampleNow; rec.active.store (true); }
 
         // new notes
@@ -3107,9 +3266,9 @@ private:
         {
             const auto& e = pmRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
             if (e.track < 0 || e.track >= numTracks) continue;
-            for (int tt : { e.track, sibling (e.track) })
+            for (int kk = 0; kk < numLanes; ++kk)
             {
-                auto& t = tracks[tt];
+                auto& t = tracks[fam (e.track, kk)];
                 t.pmT[0] = e.b; t.pmT[1] = e.vd; t.pmT[2] = e.vhz; t.pmT[3] = e.td; t.pmT[4] = e.cd; t.pmVtau = juce::jmax (.005f, e.vtau); t.pmOn = true;
             }
         }
@@ -3123,8 +3282,7 @@ private:
             auto& t = tracks[e.track]; const juce::int64 at = juce::jmax (sampleNow, toSample (e.whenMs));
             if (e.nid == -1) { if (t.nChk < 8) t.chkAt[t.nChk++] = at; continue; }   // a CHOKE GROUP hit the screen played: the track's last note stops (at its moment)
             bool hit = false;
-            for (auto& v : t.voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
-            for (auto& v : tracks[sibling (e.track)].voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
+            for (int kk = 0; kk < numLanes; ++kk) for (auto& v : tracks[fam (e.track, kk)].voices) if (v.active && v.rc.nid == e.nid) { v.relAbs = at; hit = true; }
             if (! hit && t.nRel < 8) { t.relAt[t.nRel] = at; t.relId[t.nRel] = e.nid; ++t.nRel; }
         }
         relFifo.finishedRead (n1 + n2);
@@ -3136,7 +3294,9 @@ private:
             const auto& d = duckRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
             if (d.track < 0 || d.track >= numTracks) continue;
             auto& t = tracks[d.track];
-            if (t.nDucks < 8) t.ducks[t.nDucks++] = { juce::jmax (sampleNow, toSample (d.whenMs)), d.depth };
+            const Track::DuckEv ev { juce::jmax (sampleNow, toSample (d.whenMs)), d.depth };
+            if (t.nDucks < 8) t.ducks[t.nDucks++] = ev;
+            if (auto& w = tracks[fam (d.track, 2)]; d.track < 32 && w.used && w.nDucks < 8) w.ducks[w.nDucks++] = ev;   // its SWAP lane dips with it
         }
         duckFifo.finishedRead (n1 + n2);
 
@@ -3146,7 +3306,9 @@ private:
             const auto& d = dkRing[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
             if (d.track < 0 || d.track >= numTracks) continue;
             auto& t = tracks[d.track];
-            if (t.nDks < 8) t.dks[t.nDks++] = { juce::jmax (sampleNow, toSample (d.whenMs)), d.g, d.r };
+            const Track::DkEv ev { juce::jmax (sampleNow, toSample (d.whenMs)), d.g, d.r };
+            if (t.nDks < 8) t.dks[t.nDks++] = ev;
+            if (auto& w = tracks[fam (d.track, 2)]; d.track < 32 && w.used && w.nDks < 8) w.dks[w.nDks++] = ev;
         }
         dkFifo.finishedRead (n1 + n2);
 
@@ -3254,8 +3416,22 @@ private:
             if (R == nullptr && (int) scratchR.size() < n) scratchR.resize ((size_t) n);
             float* RR = R != nullptr ? R : scratchR.data();
             if (R == nullptr) std::copy_n (L, n, RR);
-            mbus.process (L, RR, n, fx, sampleNow, &xy[1], &decks, &shots);
+            const bool cu = cue.on.load() && (int) cueB[0].size() >= n;
+            if (cu) for (auto& c : cueB) std::fill_n (c.data(), n, 0.f);
+            mbus.process (L, RR, n, fx, sampleNow, &xy[1], &decks, &shots, &plate, cu ? cueB[0].data() : nullptr, cu ? cueB[1].data() : nullptr);
             rec.write (L, R, n, sampleNow);
+            if (cu)   // the screen's phCue / phMst / phOut
+            {
+                const float k = XyBus::kf (.012, rate), a = cueT[0].load(), b = cueT[1].load(), v = cueT[2].load();
+                for (int i = 0; i < n; ++i)
+                {
+                    cueN[0] += (a - cueN[0]) * k; cueN[1] += (b - cueN[1]) * k; cueN[2] += (v - cueN[2]) * k;
+                    auto& x = cueB[0][(size_t) i]; auto& y = cueB[1][(size_t) i];
+                    x = (x * cueN[0] + L[i] * cueN[1]) * cueN[2]; y = (y * cueN[0] + RR[i] * cueN[1]) * cueN[2];
+                }
+                cue.ring.inRate.store (rate); cue.ring.write (cueB[0].data(), cueB[1].data(), n);
+            }
+            clicks.add (L, R, n, sampleNow);
             sampleNow += n;
             return;
         }
@@ -3266,6 +3442,7 @@ private:
             if (R) R[i] = master (R[i] * mg);
         }
         rec.write (L, R, n, sampleNow);
+        clicks.add (L, R, n, sampleNow);
         sampleNow += n;
     }
 
@@ -3287,8 +3464,8 @@ private:
         if (t.bake != nullptr && t.bake->state == 3) return;   // the recorded take already holds this note
         // choke: the previous note of this track fades out quickly when this one starts
         if (r.chokeOld)
-            for (auto* tv : { &t, &tracks[sibling (r.track)] })
-                for (auto& v : tv->voices)
+            for (int kk = 0; kk < numLanes; ++kk)
+                for (auto& v : tracks[fam (r.track, kk)].voices)
                     if (v.active && v.startSample <= at && v.killAt < 0) kill (v, at, r.chokeTau, rate);
         // voice cap: the oldest tail fades out fast
         int count = 0; Voice* oldest = nullptr;
@@ -3301,9 +3478,9 @@ private:
 
         auto& v = *slot;
         v = Voice();
-        v.active = true; v.rc = r;
+        v.active = true; v.rc = r; t.used = true; if (r.track >= 64) t.ringAt = at;
         v.slot = (int) (slot - t.voices);
-        if (r.chkMask != 0) for (int j = 0; j < 32; ++j) if (j != r.track % 32 && ((r.chkMask >> j) & 1u)) chokeLast (tracks[j], tracks[j + 32], at, rate);
+        if (r.chkMask != 0) for (int j = 0; j < 32; ++j) if (j != r.track % 32 && ((r.chkMask >> j) & 1u)) chokeLast (tracks, j, at, rate);
         if (r.nid > 0)   // a key-up that came before the note started
             for (int k = 0; k < t.nRel; ++k) if (t.relId[k] == r.nid) { v.relAbs = t.relAt[k]; t.relAt[k] = t.relAt[t.nRel - 1]; t.relId[k] = t.relId[t.nRel - 1]; --t.nRel; break; }
         if (r.nzBuf != nullptr) v.nzPos = (double) std::llround (r.nzOff * r.nzBuf->sampleRate);
@@ -3328,6 +3505,17 @@ private:
                 if (d > 0) { v.lE = e; v.lD = d; if (v.pos >= v.lE) v.pos = juce::jmin (juce::jmax (0.0, r.loopStart) * b.sampleRate, len - 1); }
             }
             v.stereo = b.data.getNumChannels() > 1;
+            if (r.nBd == 5)
+            {
+                static constexpr double edge[6] { 0, 160, 520, 1600, 5000, 22000 };
+                v.srcEnd = len; v.pos = len;
+                for (int k = 0; k < 5; ++k)
+                {
+                    v.bp[k] = juce::jlimit (0.0, len * .995, (double) std::llround (r.bdS[k] * b.sampleRate)); v.pos = juce::jmin (v.pos, v.bp[k]);
+                    if (k > 0) v.bHi[k].set (2, edge[k], .5, rate);
+                    if (k < 4) v.bLo[k].set (1, edge[k + 1], .5, rate);
+                }
+            }
         }
         for (int x = 0; x < r.nXf; ++x) { v.xfc[x] = r.xf[x].fStart > 0 ? r.xf[x].fStart : r.xf[x].fc; if (r.xf[x].type < 8) v.xbq[x].set (r.xf[x].type, v.xfc[x], r.xf[x].q, rate); else if (r.xf[x].type >= 16) v.xbq[x].set (r.xf[x].type - 16, v.xfc[x], r.xf[x].q, rate); else v.stereo = true; }
         if (r.ldMode >= 0) v.stereo = true;   // the ladder worklet always gives 2 channels, so the panner treats the note as stereo
@@ -3346,16 +3534,16 @@ private:
 
     // CHOKE GROUP: the track's most recent note that is still sounding stops fast (the screen's killVoice: 6 ms)
     // the last note of a track and its FX-lock lane (0.28.0: the two together)
-    static void chokeLast (Track& t, Track& lane, juce::int64 at, double rate)
+    static void chokeLast (Track* tr, int base, juce::int64 at, double rate)
     {
         Voice* last = nullptr;
-        for (auto* tv : { &t, &lane })
-            for (auto& v : tv->voices) if (v.active && v.killAt < 0 && v.startSample <= at && (last == nullptr || v.startSample > last->startSample)) last = &v;
+        for (int kk = 0; kk < numLanes; ++kk)
+            for (auto& v : tr[fam (base, kk)].voices) if (v.active && v.killAt < 0 && v.startSample <= at && (last == nullptr || v.startSample > last->startSample)) last = &v;
         if (last == nullptr) return;
         // 0.26.0 a shaped CHOP slice is 5 voices that start together (one per band): the last note is all of them
         const juce::int64 st = last->startSample;
-        for (auto* tv : { &t, &lane })
-            for (auto& v : tv->voices) if (v.active && v.killAt < 0 && v.startSample == st) kill (v, at, .006f, rate);
+        for (int kk = 0; kk < numLanes; ++kk)
+            for (auto& v : tr[fam (base, kk)].voices) if (v.active && v.killAt < 0 && v.startSample == st) kill (v, at, .006f, rate);
     }
 
     // the screen's td-ladder, sample for sample: its resonance eases below self-oscillation after 120 ms of silent input
@@ -3401,7 +3589,7 @@ private:
         for (auto& t : tracks)
         {
             int keep = 0;
-            for (int k = 0; k < t.nChk; ++k) { if (t.chkAt[k] < sampleNow + n) chokeLast (t, tracks[sibling ((int) (&t - tracks))], t.chkAt[k], rate); else t.chkAt[keep++] = t.chkAt[k]; }
+            for (int k = 0; k < t.nChk; ++k) { if (t.chkAt[k] < sampleNow + n) chokeLast (tracks, (int) (&t - tracks) & 31, t.chkAt[k], rate); else t.chkAt[keep++] = t.chkAt[k]; }
             t.nChk = keep;
         }
     }
@@ -3457,6 +3645,7 @@ private:
         // strip: volume (smoothed like setTargetAtTime 15 ms) → role low-cut → kick duck
         const float volT = t.vol.load(), hz = t.hz.load();
         if (std::abs (hz - t.hzNow) > .01f) { t.hzNow = hz; t.hp.set (2, hz, .6, rate); }
+        if (! t.wasBusy) t.volNow = volT;   // 0.31.0 a fader moved while the track was silent: the next note starts at its new level
         const float vc = (float) (1.0 - std::exp (-1.0 / (.015 * rate)));
         const float dcA = (float) (1.0 - std::exp (-1.0 / (.003 * rate))), dcR = (float) (1.0 - std::exp (-1.0 / (.07 * rate)));
         for (int i = 0; i < n; ++i)
@@ -3515,6 +3704,7 @@ private:
             const juce::int64 s = sampleNow + i;
             for (int k = 0; k < t.nPend; ++k)
                 if (t.pendAt[k] == s) cxSwitch (t, t.pend[k], s, rate);
+            if (s == t.ringAt) t.ringPh = 0;
             const float lo0 = t.loNow, hi0 = t.hiNow;
             t.loNow += (t.stripT.lo - t.loNow) * k015; t.hiNow += (t.stripT.hi - t.hiNow) * k015;
             t.ringNow += (t.stripT.ring - t.ringNow) * k015; t.rhzNow += (t.stripT.rhz - t.rhzNow) * k015;
@@ -3762,8 +3952,22 @@ private:
             const int ip = (int) v.pos; const float fr = (float) (v.pos - ip);
             int i2 = ip + 1;
             if (i2 > last) i2 = v.lE > 0 ? juce::jlimit (0, last, (int) (v.pos + 1 - v.lD)) : last;
+            if (r.nBd == 5)
+            {
+                for (int k = 0; k < 5; ++k)
+                {
+                    float a = 0, b = 0; const int bi = (int) v.bp[k];
+                    if (bi < last) { const float bf = (float) (v.bp[k] - bi); a = s0[bi] + (s0[bi + 1] - s0[bi]) * bf; b = v.stereo ? s1[bi] + (s1[bi + 1] - s1[bi]) * bf : a; }
+                    if (k > 0) { a = v.bHi[k].run (0, a); b = v.bHi[k].run (1, b); }
+                    if (k < 4) { a = v.bLo[k].run (0, a); b = v.bLo[k].run (1, b); }
+                    l += a * r.slv; rr += b * r.slv;
+                }
+            }
+            else
+            {
             l = (s0[ip] + (s0[i2] - s0[ip]) * fr) * r.slv;
             rr = (s1[ip] + (s1[i2] - s1[ip]) * fr) * r.slv;
+            }
             if ((r.kfmI > 0 || lfP || r.glT > 0 || r.peC != 0 || pmOn || r.mdT == 1) && ((s & 127) == 0 || age == 0))   // the browser's 128-sample grid (detune is k-rate); a note starting mid-block keeps the old value
             {
                 const double t = (double) (age == 0 ? 0 : age) / rate;
@@ -3778,6 +3982,7 @@ private:
                 v.fmMul = std::exp2 ((cents + penv (r, t)) / 1200.0) * glide (r, t);
             }
             v.pos += step * v.fmMul;
+            if (r.nBd == 5) { v.pos = v.srcEnd; for (auto& q : v.bp) { q += step * v.fmMul; v.pos = juce::jmin (v.pos, q); } }
             if (v.lE > 0 && v.pos >= v.lE) v.pos -= v.lD;   // wrap, keeping the fraction
             }
             // SYNTH: the oscillators' detune is a-rate in the browser — FM thump, PITCH LFO and drift are followed every sample
@@ -3964,6 +4169,11 @@ private:
     RecTake rec;
     juce::var xyVar[6]; std::function<const SampleBuf* (int)> xyBuf;
     DeckBox decks; ShotBox shots;   // v0.30.0
+    PlateBox plate; ClickBox clicks;   // v0.31.0
+    std::vector<float> cueB[2]; std::atomic<float> cueT[3] { 1.f, 0.f, .8f }; float cueN[3] { 1, 0, .8f };
+public:
+    CueOut cue;
+private:
     XyBus xy[2];   // v0.29.0 XY FX: [0] SEND return, [1] FORGE bus
     MasterBus mbus; juce::SpinLock mLock; MasterDesc mNext; std::atomic<bool> mDirty { false }, mHave { false };
     juce::var mVar; std::function<const SampleBuf* (int)> mBuf;
