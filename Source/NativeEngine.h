@@ -375,11 +375,13 @@ struct Fft
 //==============================================================================
 // Zero-latency convolution of a stereo signal with a stereo room (left with left, right with right — the browser's
 // ConvolverNode for a 2-channel response). Three parts: the first 128 taps directly, taps 128…4095 in 128-sample FFT
-// blocks, the rest in 4096-sample FFT blocks. Left and right share one complex FFT (left real, right imaginary).
+// blocks, the rest in 2048-sample FFT blocks. 0.33.0: that last part starts two blocks in, so each block's work has 2048 samples to
+// get done and is dealt out in 16 small pieces (before, one 4096-sample block was computed at once every 0.09 s — a spike that could
+// miss the deadline and crackle, although the average load was low). Left and right share one complex FFT (left real, right imaginary).
 // Built on the message thread (it allocates); the audio thread only runs process().
 struct ConvInst
 {
-    static constexpr int H = 128, B1 = 128, N1 = 256, T1 = 4096, B2 = 4096, N2 = 8192, M1 = N1 / 2 + 1, M2 = N2 / 2 + 1;
+    static constexpr int H = 128, B1 = 128, N1 = 256, T1 = 4096, B2 = 2048, N2 = 4096, M1 = N1 / 2 + 1, M2 = N2 / 2 + 1;
 
     const Fft* f1 = nullptr; const Fft* f2 = nullptr;
     int K1 = 0, K2 = 0;
@@ -390,7 +392,9 @@ struct ConvInst
     std::vector<float> in1[2], in2[2];             // [previous block, current block]
     std::vector<float> x1r[2], x1i[2], x2r[2], x2i[2]; int r1 = 0, r2 = 0;
     std::vector<float> o1[2], o2[2];
-    std::vector<float> wr, wi;                     // scratch (N2)
+    std::vector<float> wr, wi;                     // scratch (N1)
+    std::vector<float> vr, vi, a2[4], n2[2];       // the long part's own scratch, sums and finished block
+    int job = 0; bool jobLive = false;
     int p1 = 0, p2 = 0;
     bool any1 = false, any2 = false;
 
@@ -402,6 +406,10 @@ struct ConvInst
         K1 = juce::jlimit (0, (T1 - H) / B1, (len - H + B1 - 1) / B1);
         K2 = len > T1 ? (len - T1 + B2 - 1) / B2 : 0;
         wr.assign ((size_t) N2, 0.f); wi.assign ((size_t) N2, 0.f);
+        vr.assign ((size_t) N2, 0.f); vi.assign ((size_t) N2, 0.f);
+        for (auto& a : a2) a.assign ((size_t) M2, 0.f);
+        for (auto& a : n2) a.assign ((size_t) B2, 0.f);
+        for (auto& a : acc) a.assign ((size_t) M1, 0.f);
         for (int c = 0; c < 2; ++c)
         {
             auto tap = [&] (int k) { return k < len ? ir[c][(size_t) k] * scale : 0.f; };
@@ -450,22 +458,24 @@ struct ConvInst
             }
             hpos = (hpos + 1) % H;
             outL[i] += y[0] * gain[i]; outR[i] += y[1] * gain[i];
-            if (++p1 == B1) { p1 = 0; stage (1); }
-            if (++p2 == B2) { p2 = 0; stage (2); }
+            ++p2;
+            if (++p1 == B1)
+            {
+                p1 = 0; stage1();
+                if (p2 == B2) { p2 = 0; if (K2 > 0) kick(); }
+                else if (K2 > 0) piece (++job);
+            }
         }
     }
 
 private:
-    void stage (int t)
+    void stage1()
     {
-        const int B = t == 1 ? B1 : B2, N = t == 1 ? N1 : N2, M = t == 1 ? M1 : M2, K = t == 1 ? K1 : K2;
-        const Fft& F = t == 1 ? *f1 : *f2;
-        auto* in = t == 1 ? in1 : in2;
-        auto* xr = t == 1 ? x1r : x2r; auto* xi = t == 1 ? x1i : x2i;
-        auto* hr = t == 1 ? h1r : h2r; auto* hi = t == 1 ? h1i : h2i;
-        auto* o = t == 1 ? o1 : o2;
-        int& r = t == 1 ? r1 : r2;
-        bool& any = t == 1 ? any1 : any2;
+        const int B = B1, N = N1, M = M1, K = K1;
+        const Fft& F = *f1;
+        auto* in = in1; auto* xr = x1r; auto* xi = x1i; auto* hr = h1r; auto* hi = h1i; auto* o = o1;
+        int& r = r1;
+        bool& any = any1;
         if (K == 0) { for (int c = 0; c < 2; ++c) std::copy (in[c].begin() + B, in[c].end(), in[c].begin()); return; }
         // is there anything in the frame (skip the work while silent)?
         bool live = false;
@@ -521,7 +531,70 @@ private:
     }
 
     std::vector<float> acc[4];
-    std::vector<float>& accBuf (int k, int M) { if ((int) acc[k].size() < M) acc[k].resize ((size_t) M2); return acc[k]; }
+    std::vector<float>& accBuf (int k, int) { return acc[k]; }
+
+    // the long part: a 2048-sample block is complete → take the block finished in the meantime, set up the next one
+    void kick()
+    {
+        for (int c = 0; c < 2; ++c) std::swap (o2[c], n2[c]);
+        jobLive = false;
+        for (int c = 0; c < 2 && ! jobLive; ++c) for (int j = 0; j < N2; ++j) if (in2[c][(size_t) j] != 0.f) { jobLive = true; break; }
+        if (jobLive) { std::copy (in2[0].begin(), in2[0].end(), vr.begin()); std::copy (in2[1].begin(), in2[1].end(), vi.begin()); }
+        for (int c = 0; c < 2; ++c) std::copy (in2[c].begin() + B2, in2[c].end(), in2[c].begin());
+        r2 = (r2 + 1) % K2; job = 0;
+    }
+
+    // … and its work in 15 pieces, one every 128 samples: 1 forward FFT, 2–14 the products, 15 inverse FFT
+    void piece (int q)
+    {
+        constexpr int M = M2, N = N2;
+        if (q == 1)
+        {
+            float* X[4] = { x2r[0].data() + r2 * M, x2i[0].data() + r2 * M, x2r[1].data() + r2 * M, x2i[1].data() + r2 * M };
+            if (jobLive)
+            {
+                f2->run (vr.data(), vi.data(), false);
+                for (int b = 0; b < M; ++b)
+                {
+                    const int nb = (N - b) % N;
+                    const float zr = vr[(size_t) b], zi = vi[(size_t) b], cr = vr[(size_t) nb], ci = -vi[(size_t) nb], dr = zr - cr, di = zi - ci;
+                    X[0][b] = .5f * (zr + cr); X[1][b] = .5f * (zi + ci); X[2][b] = .5f * di; X[3][b] = -.5f * dr;
+                }
+                any2 = true;
+            }
+            else for (auto* x : X) std::fill_n (x, M, 0.f);
+            for (auto& a : a2) std::fill (a.begin(), a.end(), 0.f);
+            return;
+        }
+        if (! any2) { if (q == 15) for (auto& a : n2) std::fill (a.begin(), a.end(), 0.f); return; }
+        if (q <= 14)
+        {
+            for (int k = K2 * (q - 2) / 13; k < K2 * (q - 1) / 13; ++k)
+            {
+                const int xs = ((r2 - k + K2) % K2) * M, hs = k * M;
+                for (int c = 0; c < 2; ++c)
+                {
+                    const float* ar = x2r[c].data() + xs; const float* ai = x2i[c].data() + xs;
+                    const float* br = h2r[c].data() + hs; const float* bi = h2i[c].data() + hs;
+                    float* yR = a2[2 * c].data(); float* yI = a2[2 * c + 1].data();
+                    for (int b = 0; b < M; ++b) { yR[b] += ar[b] * br[b] - ai[b] * bi[b]; yI[b] += ar[b] * bi[b] + ai[b] * br[b]; }
+                }
+            }
+            return;
+        }
+        bool nonzero = false;
+        for (int b = 0; b < M && ! nonzero; ++b) for (auto& a : a2) if (a[(size_t) b] != 0.f) { nonzero = true; break; }
+        if (! nonzero) { any2 = false; for (auto& a : n2) std::fill (a.begin(), a.end(), 0.f); return; }
+        std::fill (vr.begin(), vr.end(), 0.f); std::fill (vi.begin(), vi.end(), 0.f);
+        for (int b = 0; b < M; ++b)
+        {
+            const float lr = a2[0][(size_t) b], li = a2[1][(size_t) b], rr = a2[2][(size_t) b], ri = a2[3][(size_t) b];
+            vr[(size_t) b] = lr - ri; vi[(size_t) b] = li + rr;
+            if (b > 0 && b < N / 2) { vr[(size_t) (N - b)] = lr + ri; vi[(size_t) (N - b)] = -li + rr; }
+        }
+        f2->run (vr.data(), vi.data(), true);
+        std::copy (vr.begin() + B2, vr.end(), n2[0].begin()); std::copy (vi.begin() + B2, vi.end(), n2[1].begin());
+    }
 };
 
 // The browser's WaveShaper with oversample '2x' (Chromium's UpSampler / DownSampler: a 128-tap Blackman-windowed sinc for the
@@ -3281,11 +3354,13 @@ public:
     void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* outs, int numOut, int n,
                                            const juce::AudioIODeviceCallbackContext&) override
     {
+        const juce::ScopedNoDenormals noDenormals;
         for (int c = 0; c < numOut; ++c) if (outs[c]) juce::FloatVectorOperations::clear (outs[c], n);
         const double nowMs = juce::Time::getMillisecondCounterHiRes(), rate = sr.load();
         const double pred = clkBase + (double) sampleNow * 1000.0 / rate;
         if (clkBase < 0 || std::abs (nowMs - pred) > 15.0) clkBase = nowMs - (double) sampleNow * 1000.0 / rate;   // start / dropout: jump
         else clkBase += (nowMs - pred) * .01;                                                                       // else follow slowly
+        prof.gap (juce::Time::getHighResolutionTicks(), n / rate);
         renderBlock (outs, numOut, n, clkBase + (double) sampleNow * 1000.0 / rate + latMs.load());
     }
 
@@ -3308,8 +3383,41 @@ private:
         sampleNow = 0; clkBase = -1;
     }
 
+public:
+    // 0.33.0 the cost of the parts of a block, as a share of the block's own time: notes + events / tracks / SEND / master / all.
+    // Average and worst since the last look, plus how often a block took too long (> 100 %) or the system came late for the next one.
+    struct Prof
+    {
+        static constexpr int nP = 5;
+        std::atomic<float> avg[nP] {}, top[nP] {}; std::atomic<int> over { 0 }, near { 0 }, gaps { 0 };
+        juce::int64 t0 = 0, tm = 0, lastCb = 0; double inv = 0; float part[nP] {};
+        void begin (int n, double rate) { t0 = tm = juce::Time::getHighResolutionTicks(); inv = rate / juce::jmax (1, n); for (auto& p : part) p = 0; }
+        void mark (int k) { const auto t = juce::Time::getHighResolutionTicks(); part[k] += (float) (juce::Time::highResolutionTicksToSeconds (t - tm) * inv); tm = t; }
+        void end()
+        {
+            part[4] = (float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * inv);
+            for (int k = 0; k < nP; ++k)
+            {
+                avg[k].store (avg[k].load (std::memory_order_relaxed) * .99f + part[k] * .01f, std::memory_order_relaxed);
+                if (part[k] > top[k].load (std::memory_order_relaxed)) top[k].store (part[k], std::memory_order_relaxed);
+            }
+            if (part[4] > 1.f) over.fetch_add (1, std::memory_order_relaxed); else if (part[4] > .7f) near.fetch_add (1, std::memory_order_relaxed);
+        }
+        void gap (juce::int64 now, double blockSec)
+        {
+            if (lastCb != 0) { const double d = juce::Time::highResolutionTicksToSeconds (now - lastCb); if (d > 2.0 * blockSec + .002 && d < 2.0) gaps.fetch_add (1, std::memory_order_relaxed); }
+            lastCb = now;
+        }
+    } prof;
+private:
     // `audibleMs`: the app-clock time at which the first sample of this block will be heard
     void renderBlock (float* const* outs, int numOut, int n, double audibleMs)
+    {
+        prof.begin (n, sr.load());
+        renderParts (outs, numOut, n, audibleMs);
+        prof.mark (3); prof.end();
+    }
+    void renderParts (float* const* outs, int numOut, int n, double audibleMs)
     {
         const double rate = sr.load();
         if (n > maxBlock) { for (auto& t : tracks) { t.out.setSize (2, n); t.snd.setSize (2, n); } maxBlock = n; fx.prepare (rate, n); mbus.prepare (rate, n); for (auto& x : xy) x.grow (n); decks.grow (n); }
@@ -3444,6 +3552,7 @@ private:
 
         // render: spread busy tracks over the workers and this thread
         blockN = n; blockRate = rate;
+        prof.mark (0);
         // Other cores help only when one core is really busy (measured), and the audio thread never waits for a helper
         // that has not started: every track is a job anyone can take, the audio thread takes jobs too, and at the end it
         // only waits for the jobs already running on a helper.
@@ -3451,17 +3560,16 @@ private:
         if (useHelpers && nb > 1 && nWorkers > 0)
         {
             for (int k = 0; k < nb; ++k) jobList[k] = busyList[k];
-            jobCount = nb; jobsDone.store (0); nextJob.store (0, std::memory_order_release);
+            jobsDone.store (0); nextJob.store (((juce::uint64) ++jobStamp << 32) | ((juce::uint64) nb << 16), std::memory_order_release);
             jobGen.fetch_add (1, std::memory_order_release);
             for (int w = 0; w < juce::jmin (nWorkers, nb - 1); ++w) workers[(size_t) w]->wake.signal();
             for (;;)
             {
-                const int k = nextJob.fetch_add (1, std::memory_order_acq_rel);
-                if (k >= nb) break;
+                const int k = claimJob();
+                if (k < 0) break;
                 renderTrack (jobList[k]); jobsDone.fetch_add (1, std::memory_order_acq_rel);
             }
             while (jobsDone.load (std::memory_order_acquire) < nb) std::this_thread::yield();
-            jobCount = 0;
         }
         else
             for (int k = 0; k < nb; ++k) renderTrack (busyList[k]);
@@ -3474,6 +3582,7 @@ private:
             else if (useHelpers && loadAvg < .12) useHelpers = false;
         }
 
+        prof.mark (1);
         // sum → master
         float* L = numOut > 0 ? outs[0] : nullptr;
         float* R = numOut > 1 ? outs[1] : nullptr;
@@ -3493,6 +3602,7 @@ private:
             fx.render (sL, sR, sB, ns, L, R != nullptr ? R : scratchR.data(), n, sampleNow, &xy[0]);
             (void) fr;
         }
+        prof.mark (2);
         if (mHave.load())   // v0.19.0 the screen's whole master path (facetNatMaster)
         {
             if (mDirty.load())
@@ -4241,12 +4351,14 @@ private:
         Worker (NativeEngine& e, int i) : Thread ("facet-dsp-" + juce::String (i)), eng (e)
         {
             // realtime priority where the system allows it, else the highest normal priority
-            if (! startRealtimeThread (juce::Thread::RealtimeOptions{}.withPriority (8)))
+            // 0.33.0 with an audio block's own timing (it was "any time within 10 ms", longer than a block's deadline leaves)
+            if (! startRealtimeThread (juce::Thread::RealtimeOptions{}.withPriority (8).withPeriodMs (5.8).withProcessingTimeMs (1.5).withMaximumProcessingTimeMs (3.0)))
                 startThread (juce::Thread::Priority::highest);
         }
         void quit() { signalThreadShouldExit(); wake.signal(); stopThread (2000); }
         void run() override
         {
+            const juce::ScopedNoDenormals noDenormals;
             while (! threadShouldExit())
             {
                 wake.wait (100);
@@ -4256,9 +4368,8 @@ private:
                 seen = gen;
                 for (;;)
                 {
-                    const int n = eng.jobCount;
-                    const int k = eng.nextJob.fetch_add (1, std::memory_order_acq_rel);
-                    if (k >= n) break;
+                    const int k = eng.claimJob();
+                    if (k < 0) break;
                     eng.renderTrack (eng.jobList[k]); eng.jobsDone.fetch_add (1, std::memory_order_acq_rel);
                 }
             }
@@ -4288,14 +4399,24 @@ private:
     std::atomic<bool> haveClock { false };
     std::atomic<int> nVoices { 0 }, late { 0 };
     // shared job list for the helpers
-    int jobList[numTracks] {}; int jobCount = 0;
-    std::atomic<int> nextJob { 1 << 20 }, jobsDone { 0 }, jobGen { 0 };
+    int jobList[numTracks] {}; juce::uint32 jobStamp = 0;
+    std::atomic<juce::uint64> nextJob { 0 }; std::atomic<int> jobsDone { 0 }, jobGen { 0 };
+    int claimJob()
+    {
+        auto v = nextJob.load (std::memory_order_acquire);
+        for (;;)
+        {
+            const int k = (int) (v & 0xffff), n = (int) ((v >> 16) & 0xffff);
+            if (k >= n) return -1;
+            if (nextJob.compare_exchange_weak (v, v + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return k;
+        }
+    }
     bool useHelpers = false; double loadAvg = 0; int forceHelpers = -1;
 public:
     bool helpersOn() const { return useHelpers; }
     void setForceHelpers (int m) { forceHelpers = m; useHelpers = m > 0; }   // tests: −1 automatic, 0 never, 1 always
     double renderLoad() const { return loadAvg; }
-    int xruns() { if (auto* d = device.getCurrentAudioDevice()) return d->getXRunCount(); return -1; }
+    int xruns() { return prof.over.load() + prof.gaps.load(); }   // 0.33.0 counted here: on macOS the device itself does not count them
 private:
     juce::int64 sampleNow = 0;
     int maxBlock = 512, blockN = 0; double blockRate = 48000.0;
