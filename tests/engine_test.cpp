@@ -42,6 +42,34 @@ int main (int argc, char** argv)
         juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
         return 0;
     }
+    // --deck <desc.json> <seconds> <out.f32>: the DJ decks (and one-shots) alone; desc.json {buffers, ev:[facetNatDeck…], xy:[facetNatXy…]}, times in ms from 0
+    if (argc >= 5 && juce::String (argv[1]) == "--deck")
+    {
+        auto js = juce::JSON::parse (juce::File (argv[2]));
+        std::map<int, std::unique_ptr<facet::SampleBuf>> bufs;
+        for (auto& b : *js["buffers"].getArray())
+        {
+            juce::MemoryBlock mb; juce::File (b["file"].toString()).loadFileAsData (mb); const int ch = b["ch"], len = b["len"];
+            auto sb = std::make_unique<facet::SampleBuf>(); sb->sampleRate = b["sr"]; sb->data.setSize (ch, len);
+            for (int c = 0; c < ch; ++c) sb->data.copyFrom (c, 0, static_cast<const float*> (mb.getData()) + (size_t) c * (size_t) len, len);
+            bufs[(int) b["id"]] = std::move (sb);
+        }
+        auto gb = [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); };
+        const double rate = 48000; const int B = (int) js.getProperty ("block", 256); const double delay = js.getProperty ("arrive", 0.0);   // arrive: ms a message reaches the app after its moment
+        facet::FxHost fx; fx.prepare (rate, B); auto box = std::make_unique<facet::DeckBox>(); box->prepare (rate, B);
+        auto* ev = js["ev"].getArray(); int ei = 0; const int N = (int) (juce::String (argv[3]).getDoubleValue() * rate);
+        std::vector<float> L ((size_t) B), R ((size_t) B); juce::MemoryOutputStream mo;
+        for (int p = 0; p < N; p += B)
+        {
+            while (ev != nullptr && ei < ev->size() && ((double) (*ev)[ei]["at"] + delay) * 48 < p + (delay > 0 ? 0 : B)) facet::NativeEngine::deckMsg (*box, (*ev)[ei++], gb);
+            box->poll ([] (double ms) { return (juce::int64) std::llround (ms * 48.0); });
+            std::fill (L.begin(), L.end(), 0.f); std::fill (R.begin(), R.end(), 0.f);
+            box->render (L.data(), R.data(), B, p);
+            for (int i = 0; i < B; ++i) { mo.write (&L[(size_t) i], 4); mo.write (&R[(size_t) i], 4); }
+        }
+        juce::File (argv[4]).replaceWithData (mo.getData(), mo.getDataSize());
+        return 0;
+    }
     // --xy <desc.json> <in.f32 stereo interleaved> <out.f32>: one XY bus alone (app 0.29.0); desc.json {buffers, ev:[{at: sample, d: facetNatXy}]}
     //   out = dry + effects (like the SEND return's bus)
     if (argc >= 5 && juce::String (argv[1]) == "--xy")
@@ -142,6 +170,12 @@ int main (int argc, char** argv)
             for (auto& v : *cx) eng.pushCx ((int) v["i"], (double) v["w"], v);
         if (auto* bk = js["bakes"].getArray())
             for (auto& v : *bk) eng.setBake ((int) v["i"], true, (double) v["w"], (double) v["len"]);
+        {
+            auto gb = [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); };
+            if (js["master"].isObject()) eng.setMasterDesc (js["master"], gb);
+            if (auto* a = js["decks"].getArray()) for (auto& x : *a) eng.deckVar (x, gb);
+            if (auto* a = js["shots"].getArray()) for (auto& x : *a) eng.shotVar (x, gb);
+        }
         if (js.hasProperty ("fx")) eng.setFx (js["fx"], [&bufs] (int id) -> const facet::SampleBuf* { auto it = bufs.find (id); return it == bufs.end() ? nullptr : it->second.get(); });
         if (auto* eqs = js["eq"].getArray())
             for (auto& q : *eqs)
